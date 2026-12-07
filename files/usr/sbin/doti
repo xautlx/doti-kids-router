@@ -24,7 +24,7 @@ import { collect as envCollect } from 'doti.env';
 import { check as hcCheck } from 'doti.health';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
 
-const VERSION = '2.3.3';
+const VERSION = '2.3.4';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -40,6 +40,9 @@ const cfg = {
 	board: getenv('DOTI_BOARD') || '/etc/board.json',
 	sysnet: getenv('DOTI_SYSNET') || '/sys/class/net',
 	sysphy: getenv('DOTI_SYSPHY') || '/sys/class/ieee80211',
+	sysblk: getenv('DOTI_SYSBLK') || '/sys/class/block',
+	dt: getenv('DOTI_DT') || '/proc/device-tree',
+	dmi: getenv('DOTI_DMI') || '/sys/class/dmi/id',
 	updater: getenv('DOTI_UPDATER') || '/usr/sbin/doti-update',
 	updDir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
 	updFix: getenv('DOTI_UPD_FIX') || '/usr/libexec/doti/updater-fix',
@@ -114,10 +117,31 @@ function newIdentity() {
 }
 // 出厂 MAC（硬件指纹，重刷不变）：按顺序取第一个像样的——标签 MAC、eth0、开机时从出厂分区读出写进 board.json 的 LAN / WAN 口 MAC、第一块无线芯片的 MAC。
 // 随机生成的（本地管理位为 1）、全 0 的不算：很多新机型 eth0 是随机的，真实 MAC 由系统脚本从出厂分区读出再设置
+// 这一轮的顺序和判断不能改：已经登记过的设备指纹要保持不变
 function goodMac(m) {
 	m = lc(trim(m ?? ''));
 	if (!match(m, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) || m == '00:00:00:00:00:00') return null;
 	return index('2367abef', substr(m, 1, 1)) >= 0 ? null : m;
+}
+// 第二轮（上一轮都没有时）：按内核标的来源判断（和 udev 判断网卡地址是否固定的做法一样，看 addr_assign_type，不看本地管理位）。
+// 0 = 网卡固有、2 = 取自别的设备，重启不变；1 = 随机、3 = 系统设的，不算。开发板（U-Boot 按芯片序列号生成、本地管理位为 1）、虚拟机网卡靠这一轮
+function permMac(m) {
+	m = lc(trim(m ?? ''));
+	if (!match(m, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) || m == '00:00:00:00:00:00' || m == 'ff:ff:ff:ff:ff:ff') return null;
+	return index('13579bdf', substr(m, 1, 1)) >= 0 ? null : m;   // 组播地址不算
+}
+function sysMacs() {
+	const out = [];
+	for (let n in sort(fs.lsdir(cfg.sysnet) ?? [])) {
+		const d = cfg.sysnet + '/' + n;
+		if (!fs.stat(d + '/device')) continue;   // 只要真实网卡（网桥、隧道等虚拟接口没有 device）
+		const t = trim(fs.readfile(d + '/addr_assign_type') ?? '');
+		if (t != '0' && t != '2') continue;
+		const m = permMac(fs.readfile(d + '/address'));
+		if (m) push(out, m);
+	}
+	for (let p in sort(fs.lsdir(cfg.sysphy) ?? [])) { const m = permMac(fs.readfile(cfg.sysphy + '/' + p + '/macaddress')); if (m) push(out, m); }
+	return out;
 }
 function factoryMac() {
 	let b = null;
@@ -126,11 +150,24 @@ function factoryMac() {
 		const g = goodMac(m);
 		if (g) return g;
 	}
+	return sysMacs()[0];
+}
+// 连固定的 MAC 都没有（网卡每次开机随机）：退到别的重刷不变的硬件编号——芯片序列号（设备树）、x86 主板 UUID、eMMC 的 CID
+function hwSerial() {
+	const bad = /^(0+|f+|03000200-0400-0500-0006-000700080009|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
+	const mmc = filter(sort(fs.lsdir(cfg.sysblk) ?? []), x => match(x, /^mmcblk[0-9]+$/));
+	for (let f in [cfg.dt + '/serial-number', cfg.dmi + '/product_uuid', ...map(mmc, x => cfg.sysblk + '/' + x + '/device/cid')]) {
+		const v = lc(replace(fs.readfile(f) ?? '', /[^0-9A-Za-z-]/g, ''));   // 设备树的值带结尾的 \0
+		if (length(v) >= 8 && !match(v, bad)) return v;
+	}
 	return null;
 }
 // 运行中不会变：取一次
 let hwMemo = null;
-function hwHash() { if (hwMemo == null) { const m = factoryMac(); hwMemo = m ? sha256('doti-mac|' + m) : ''; } return hwMemo; }
+function hwHash() {
+	if (hwMemo == null) { const m = factoryMac(), s = m ? null : hwSerial(); hwMemo = m ? sha256('doti-mac|' + m) : s ? sha256('doti-hw|' + s) : ''; }
+	return hwMemo;
+}
 // 身份文件坏了（读出来不是完整身份）：留一份 identity.json.bad 方便排查，再生成新身份
 function identity() {
 	const id = readJson(etc('identity.json'), null);
