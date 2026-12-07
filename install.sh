@@ -37,7 +37,15 @@ fail_report() {
 	id=$(echo "${DISTRIB_ID:-}" | cln 16); ar=$(echo "${DISTRIB_ARCH:-}" | cln 32)
 	bd=$(cat /tmp/sysinfo/board_name 2>/dev/null | cln 32)
 	fk=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}'); mk=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
-	er=""; [ -s "$TMP/out" ] && er=$(grep -iE '^ *(error|\* )|no space|unable to|killed|cannot|failed' "$TMP/out" | grep -viE '^WARNING|^[0-9]+ errors?;' | tail -1 | cln 120)
+	er=""; [ -s "$TMP/out" ] && er=$(grep -iE '^ *(error|\* )|no space|unable to|killed|cannot|failed' "$TMP/out" | grep -viE '^WARNING|^[0-9]+ errors?;' | tail -1)
+	# apk 缺包时出错行只有「unable to select packages:」，缺的包名在下面缩进的行里：换成包名（最多 4 个）
+	case "$er" in *"unable to select packages"*)
+		miss=$(awk '/unable to select packages/ { f = 1; next } /^[^ ]/ { f = 0 } f && /^  [^ ]/ { p = $0; sub(/^ +/, "", p); sub(/[ :].*/, "", p); print p }' "$TMP/out" | sort -u | head -4 | tr '\n' ',' | sed 's/,$//')
+		[ -n "$miss" ] && er="unable to select: $miss" ;;
+	esac
+	# 最后一次是从哪个源装的：国内镜像的主机名 / sys（系统的源）
+	case "${IDX:-}" in http*) er="$er (src $(echo "$IDX" | sed -E 's#^https?://([^/]+).*#\1#'))" ;; sys) er="$er (src sys)" ;; esac
+	er=$(printf '%s' "$er" | cln 120)
 	( wget -q -T 8 -O /dev/null "${LATEST%latest}fail&s=$STEP&os=$os&pm=${PM:-}&id=$id&ar=$ar&bd=$bd&fk=${fk:-}&mk=${mk:-}&why=$WHY&er=$er" ) >/dev/null 2>&1 &
 }
 die() { echo "[一点守护] ✗ $*" >&2; fail_report; rm -rf "$TMP"; exit 1; }
@@ -185,6 +193,15 @@ inst_note() {
 	mkdir -p "$ETCD" && printf '{"at":%s,"dur":%s,"ver":"%s","pm":"%s","via":"%s","wdrv":"%s"}\n' \
 		"$(date +%s)" "$(( $(date +%s) - ${START:-$(date +%s)} ))" "$1" "$PM" "$via" "$WDRV" > "$ETCD/install.json"
 }
+# 门铃组件（mosquitto-client-nossl）是主程序的依赖，但有的 opkg（如 Kwrt 带的）缺依赖也照样装上主程序：装完再看一眼，没有就单独补装一次。
+# 还是没有不算安装失败：在家管理照常，远程操作要等兜底同步（最长 30 分钟）；服务起来后自检会发现，在后台自动再补
+bell_step() {
+	[ -x "${DOTI_MQTT_BIN:-/usr/bin/mosquitto_sub}" ] && return 0
+	say "门铃组件（mosquitto-client-nossl）没装上，再装一次……"
+	if inst mosquitto-client-nossl >/dev/null 2>&1 && [ -x "${DOTI_MQTT_BIN:-/usr/bin/mosquitto_sub}" ]; then say "  已装好"; return 0; fi
+	say "  还是没装上：在家管理不受影响，远程操作会慢一些（最长 30 分钟生效）；路由器之后会在后台自动再补装"
+	return 1
+}
 # 只要函数（测试用）
 [ "${DOTI_INSTALL_LIB:-}" = 1 ] && return 0 2>/dev/null
 
@@ -291,6 +308,7 @@ if [ $r != 0 ]; then
 	*) die "安装失败：常见原因是这台路由器的软件源里没有门铃组件 mosquitto-client-nossl，或空间不够（最低 16MB 闪存、64MB 内存，这样的路由器暂不支持）。请把上面的出错信息发给客服（小程序「一点守护」→「联系客服」）" ;;
 	esac
 fi
+bell_step
 # 6 升级程序
 upd_step
 # 电脑版微信要用的 UDP 通道组件（可选）：先装 ucode 的 socket 模块（24.10 起官方源有）；老系统源里没有就装 LuCI 的 nixio

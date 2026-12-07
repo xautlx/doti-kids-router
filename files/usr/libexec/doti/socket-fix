@@ -73,5 +73,7 @@ if have; then
 	/etc/init.d/doti start >/dev/null 2>&1
 	exit 0
 fi
-log "补装 UDP 通道组件（ucode-mod-socket / luci-lib-nixio + lua）没成功（电脑版微信连不上路由器，手机不受影响），3 天后再试：$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1)"
+er=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1)
+log "补装 UDP 通道组件（ucode-mod-socket / luci-lib-nixio + lua）没成功（电脑版微信连不上路由器，手机不受影响），3 天后再试：$er"
+echo "$er" >&2   # 由 dep-fix 调用时，它取这一行当原因
 exit 1

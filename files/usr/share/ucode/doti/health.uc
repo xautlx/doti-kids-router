@@ -40,3 +40,71 @@ export function check(o) {
 	if (!o.stat('/usr/lib/ucode/socket.so') && !(o.stat('/usr/lib/lua/nixio.so') && o.stat('/usr/bin/lua'))) push(opt, 'udp');   // 电脑版微信用的 UDP 通道组件
 	return { bad: sort(bad), opt: sort(opt) };
 };
+
+// ---------- 补装：自检发现缺的组件，后台自动补装（dep-fix） ----------
+// 能补的只有装包能解决的三项：门铃组件、网页服务、电脑版微信通道组件。
+// need：连着看到几次才补（网页服务可能正好在重启，看到两次再动手）；max：同一版本最多补几次，到了就不再自动补，等下一个版本。
+// 换版本（新装、升级）次数清零：新版本装好后的第一次自检（启动 3 分钟）就补，之后按 GAPS 拉长间隔，
+// 头一天密集（10 分钟、30 分钟、1、2、4 小时），之后每 6 小时一次
+export const FIX = {
+	mqtt: { need: 1, max: 20, name: '门铃组件' },
+	web: { need: 2, max: 20, name: '网页服务' },
+	udp: { need: 1, max: 6, name: '电脑版微信通道组件' },
+};
+export const GAPS = [ 600, 1800, 3600, 7200, 14400, 21600 ];
+
+// 补过 n 次后，离上次至少隔多久再补
+function gapOf(n) { return n <= 0 ? 0 : GAPS[min(n, length(GAPS)) - 1]; }
+
+function fixState(st, ver) {
+	return (type(st) == 'object' && st.v == ver && type(st.it) == 'object') ? st : { v: ver, it: {} };
+}
+
+// 这一轮要补哪几项。st：存着的补装记录 { v 版本, it: { 名字: { n 补过几次, at 上次补的时间 } } }；
+// h：自检结果；seen：连着看到的次数（只在内存里）；t：现在的时间。
+// 回 { st 新记录, changed 要不要存, run [这次要补的], seen }；调用方真的启动了补装再 mark
+export function fixPlan(st, h, ver, t, seen) {
+	const s0 = st;
+	st = fixState(st, ver);
+	let changed = st !== s0;
+	const want = filter([ ...(h?.bad ?? []), ...(h?.opt ?? []) ], x => FIX[x] != null);
+	const seen2 = {}, run = [];
+	for (let k in keys(st.it)) if (index(want, k) < 0) { delete st.it[k]; changed = true; }   // 好了：清掉记录，下次再缺从头来
+	for (let k in want) {
+		seen2[k] = (seen?.[k] ?? 0) + 1;
+		if (seen2[k] < FIX[k].need) continue;
+		const e = st.it[k] ?? { n: 0, at: 0 };
+		if (e.n >= FIX[k].max) continue;
+		if (e.at > t) { e.at = t; st.it[k] = e; changed = true; }   // 时钟往回调过：从现在重新算间隔
+		if (t - e.at >= gapOf(e.n)) push(run, k);
+	}
+	return { st, changed, run: sort(run), seen: seen2 };
+};
+
+// 记下这一轮启动了补装
+export function fixMark(st, ver, run, t) {
+	st = fixState(st, ver);
+	for (let k in run) { const e = st.it[k] ?? { n: 0, at: 0 }; st.it[k] = { n: e.n + 1, at: t }; }
+	return st;
+};
+
+// 补装脚本的结果 r = { at, net: 0/1, r: { 名字: { ok, er } } } → { st, notes: [{ err 真假, msg }] }。
+// 网络不通（国内镜像、官方源都连不上）没真装：这次不算次数，过 10 分钟再试；装不上记运行错误（随报到上云）
+export function fixDone(st, ver, r) {
+	st = fixState(st, ver);
+	const notes = [];
+	if (type(r?.r) != 'object') return { st, notes };
+	for (let k in sort(keys(r.r))) {
+		const f = FIX[k], x = r.r[k], e = st.it[k];
+		if (!f) continue;
+		if (x?.ok === true) push(notes, { err: false, msg: '已补装' + f.name });
+		else if (r.net === 0) {
+			if (e && e.n > 0) st.it[k] = { n: e.n - 1, at: (r.at ?? e.at) + GAPS[0] - gapOf(e.n - 1) };
+			push(notes, { err: false, msg: '补装' + f.name + '：连不上软件源，过一会儿再试' });
+		} else {
+			const n = e?.n ?? 1;
+			push(notes, { err: true, msg: sprintf('补装%s没成功（%d/%d）%s：%s', f.name, n, f.max, n >= f.max ? '，不再自动补' : '', x?.er || '原因不明') });
+		}
+	}
+	return { st, notes };
+};

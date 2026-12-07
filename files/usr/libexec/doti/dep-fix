@@ -1,0 +1,149 @@
+#!/bin/sh
+# 补装自检发现缺的组件（管控程序按自检结果在后台调，什么时候补、补几次由管控程序定）：
+#   mqtt  门铃组件 mosquitto-client-nossl（远程命令即时送达）
+#   web   网页服务 uhttpd（小程序和后台都靠它）：没装就装；装着就补上一点守护的两个实例、重启
+#   udp   电脑版微信的 UDP 通道组件：交给 socket-fix
+# 先看连不连得上软件源（国内镜像、官方源都连不上就不装，结果记 net=0，管控程序不算一次）；
+# 装包先用本地已有的索引，再经国内镜像（只用临时配置，不改系统的软件源），最后用系统的源。
+# 结果写 --out 指定的文件：{"at":时间,"net":1,"r":{"mqtt":{"ok":true},"web":{"ok":false,"er":"最后一行出错信息"}}}
+# 用法：dep-fix --out <结果文件> <项>…
+R=${DOTI_SYSROOT:-}
+LOCK=${DOTI_DEPFIX_LOCK:-/tmp/doti-dep-fix.pid}
+OPKG=${DOTI_OPKG:-opkg}
+APK=${DOTI_APK:-apk}
+FETCH=${DOTI_FETCH:-uclient-fetch}
+UCI=${DOTI_UCI:-uci}
+INITD=${DOTI_INITD:-/etc/init.d}
+SOCKFIX=${DOTI_SOCKET_FIX:-/usr/libexec/doti/socket-fix}
+W=${DOTI_DEPFIX_TMP:-/tmp/doti-dep-fix}
+OPKG_ETC=${DOTI_OPKG_ETC:-/etc/opkg}; OPKG_CONF=${DOTI_OPKG_CONF:-/etc/opkg.conf}; APK_REPOS=${DOTI_APK_REPOS:-/etc/apk/repositories.d}
+MIRRORS=${DOTI_MIRRORS_CN:-https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.aliyun.com/openwrt}
+OFFICIAL=${DOTI_OFFICIAL:-https://downloads.openwrt.org}
+log() { logger -t doti "$*" 2>/dev/null; [ -n "${DOTI_LOGFILE:-}" ] && echo "$*" >> "$DOTI_LOGFILE"; return 0; }
+lim() { s=$1; shift; "$@" & p=$!; ( sleep "$s"; kill "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; wait "$p"; r=$?; kill "$w" 2>/dev/null; return $r; }
+# 包管理器被占着（安装脚本、升级程序正在装）：等一会儿再来，不算失败。输出在 $out
+pm() {
+	i=0
+	while :; do
+		out=$("$@" 2>&1) && return 0
+		case "$out" in *"Could not lock"*|*"Unable to lock"*|*"Resource temporarily unavailable"*) ;; *) return 1;; esac
+		i=$((i + 1)); [ $i -ge 20 ] && return 1
+		sleep "${DOTI_DEPFIX_RETRY:-15}"
+	done
+}
+# 出错信息的最后一行：去掉引号和反斜杠（放进 JSON；引号里的内容上报时会被当成名字遮掉）
+lastline() { printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -1 | tr -d '"\\\001-\037'"'" | head -c 100; }
+
+OUT=""
+[ "${1:-}" = --out ] && { OUT=$2; shift 2; }
+[ -n "$OUT" ] && [ $# -gt 0 ] || { echo "用法：dep-fix --out <结果文件> <项>…" >&2; exit 2; }
+if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then exit 0; fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"; rm -rf "$W"' EXIT
+
+# 一键安装脚本还在跑（它的临时目录在）：等它装完，最多等 10 分钟
+i=0; while [ -d "${DOTI_INSTALL_TMP:-/tmp/doti-install}" ] && [ $i -lt 40 ]; do sleep "${DOTI_DEPFIX_RETRY:-15}"; i=$((i + 1)); done
+
+has() {
+	case "$1" in
+	mqtt) [ -x "$R/usr/bin/mosquitto_sub" ] ;;
+	web) [ -x "$R/usr/sbin/uhttpd" ] ;;
+	udp) [ -f "$R/usr/lib/ucode/socket.so" ] || { [ -f "$R/usr/lib/lua/nixio.so" ] && [ -x "$R/usr/bin/lua" ]; } ;;
+	*) return 1 ;;
+	esac
+}
+pkg() { case "$1" in mqtt) echo mosquitto-client-nossl ;; web) echo uhttpd ;; esac; }
+
+# 软件源连不连得上（任意一个镜像或官方源能打开就算）
+online() {
+	for u in $MIRRORS $OFFICIAL; do lim 20 "$FETCH" -q -T 15 -O /dev/null "$u/" >/dev/null 2>&1 && return 0; done
+	return 1
+}
+
+# 装一个包：本地索引 → 国内镜像 → 系统的源；装上返回 0，出错信息在 $out
+inst() {
+	if command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; then
+		pm "$APK" add --no-network "$1" && return 0
+		for m in $MIRRORS; do
+			rm -rf "$W"; mkdir -p "$W"
+			cat "$APK_REPOS"/*.list 2>/dev/null | sed "s#https*://downloads.openwrt.org#$m#" > "$W/repos"
+			[ -s "$W/repos" ] || continue
+			lim 300 "$APK" update --repositories-file "$W/repos" >/dev/null 2>&1
+			pm "$APK" add --repositories-file "$W/repos" "$1" && return 0
+		done
+		lim 300 "$APK" update >/dev/null 2>&1
+		pm "$APK" add "$1"
+	else
+		pm "$OPKG" install "$1" && return 0
+		for m in $MIRRORS; do
+			rm -rf "$W"; mkdir -p "$W/feeds" "$W/lists"
+			for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && sed "s#https*://downloads.openwrt.org#$m#" "$f" > "$W/feeds/${f##*/}"; done
+			sed "s#^lists_dir .*#lists_dir ext $W/lists#" "$OPKG_CONF" > "$W/opkg.conf" 2>/dev/null
+			grep -q '^lists_dir' "$W/opkg.conf" || echo "lists_dir ext $W/lists" >> "$W/opkg.conf"
+			# 个别源（如 telephony）镜像上没有时 update 报错，其余索引照样能用：不看 update 的结果，直接装
+			pm lim 180 env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf" update
+			pm env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf" install "$1" && return 0
+		done
+		pm lim 180 "$OPKG" update
+		pm "$OPKG" install "$1"
+	fi
+}
+
+# 网页服务：一点守护的两个实例（小程序 8899、后台 8900）配置丢了就补上，再启用、重启
+web_conf() {
+	for x in doti_pub:8899:10 doti_admin:8900:15; do
+		s=${x%%:*}; t=${x##*:}; port=${x#*:}; port=${port%%:*}
+		[ "$("$UCI" -q get uhttpd.$s.home)" = "/www-doti/${s#doti_}" ] && continue
+		"$UCI" set uhttpd.$s=uhttpd
+		"$UCI" -q delete uhttpd.$s.listen_http
+		"$UCI" add_list uhttpd.$s.listen_http="0.0.0.0:$port"
+		"$UCI" set uhttpd.$s.home="/www-doti/${s#doti_}"
+		"$UCI" set uhttpd.$s.cgi_prefix=/doti
+		"$UCI" set uhttpd.$s.no_dirlists=1
+		"$UCI" set uhttpd.$s.rfc1918_filter=1
+		"$UCI" set uhttpd.$s.max_requests=3
+		"$UCI" set uhttpd.$s.script_timeout=$t
+		"$UCI" set uhttpd.$s.network_timeout=$t
+		log "补上网页服务配置 $s"
+	done
+	"$UCI" commit uhttpd
+	"$INITD/uhttpd" enable >/dev/null 2>&1
+	"$INITD/uhttpd" restart >/dev/null 2>&1
+}
+
+now() { date +%s; }
+res=""; net=1
+add() { res="$res${res:+,}\"$1\":$2"; }
+need_net=0
+for k in "$@"; do has "$k" || need_net=1; done
+[ "$need_net" = 1 ] && ! online && net=0
+for k in "$@"; do
+	case "$k" in mqtt|web|udp) ;; *) continue ;; esac
+	if [ "$k" = udp ]; then
+		# socket-fix 自己经镜像装、装上后重新启动服务；这里不受它 3 天一次的限制，也不用等开机
+		out=""
+		has udp || { [ $net = 1 ] && out=$(DOTI_SOCKET_MARK="$W.udp-mark" DOTI_SOCKET_WAIT=0 sh "$SOCKFIX" 2>&1); rm -f "$W.udp-mark"; }
+		if has udp; then add udp '{"ok":true}'; else add udp "{\"ok\":false,\"er\":\"$(lastline "$out")\"}"; fi
+		continue
+	fi
+	if has "$k"; then
+		[ "$k" = web ] && web_conf
+		add "$k" '{"ok":true}'
+		continue
+	fi
+	[ $net = 1 ] || { add "$k" '{"ok":false,"er":"net"}'; continue; }
+	out=""
+	inst "$(pkg "$k")"
+	if has "$k"; then
+		log "已补装 $(pkg "$k")"
+		[ "$k" = web ] && web_conf
+		add "$k" '{"ok":true}'
+	else
+		er=$(lastline "$out")
+		log "补装 $(pkg "$k") 没成功：$er"
+		add "$k" "{\"ok\":false,\"er\":\"$er\"}"
+	fi
+done
+mkdir -p "$(dirname "$OUT")"
+printf '{"at":%s,"net":%s,"r":{%s}}\n' "$(now)" "$net" "$res" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
+exit 0

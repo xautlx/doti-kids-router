@@ -21,10 +21,10 @@ import { backoff, post as cloudPost, url as cloudUrl } from 'doti.cloud';
 import { hexRand, lanAddr, logger, sh } from 'doti.sys';
 import { make as accountMake } from 'doti.account';
 import { collect as envCollect } from 'doti.env';
-import { check as hcCheck } from 'doti.health';
+import { check as hcCheck, fixDone, fixMark, fixPlan } from 'doti.health';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
 
-const VERSION = '2.3.4';
+const VERSION = '2.3.5';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -46,6 +46,8 @@ const cfg = {
 	updater: getenv('DOTI_UPDATER') || '/usr/sbin/doti-update',
 	updDir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
 	updFix: getenv('DOTI_UPD_FIX') || '/usr/libexec/doti/updater-fix',
+	depFix: getenv('DOTI_DEP_FIX') || '/usr/libexec/doti/dep-fix',
+	depLock: getenv('DOTI_DEPFIX_LOCK') || '/tmp/doti-dep-fix.pid',
 	updInitd: getenv('DOTI_UPD_INITD') || '/etc/init.d/doti-updater',
 	date: getenv('DOTI_DATE') || 'date',
 	sys: getenv('DOTI_SYSROOT') || '',
@@ -916,6 +918,31 @@ function hcSafe(id, c) {
 		return null;
 	}
 }
+// 补装：自检发现缺的组件（门铃组件、网页服务、电脑版微信通道组件）在后台自动补装（dep-fix）。
+// 什么时候补、最多补几次见 doti.health 的 fixPlan：换版本后的第一次自检就补，头一天密集、之后每 6 小时，同一版本有上限。
+// 记录存 /etc/doti/depfix.json（只在真补的时候写）；补装脚本的结果写在内存盘，这里读走：装不上记运行错误，随报到上云
+let depSeen = {};
+function depFixStep(h) {
+	try {
+		let st = readJson(etc('depfix.json'), null);
+		const done = readJson(tmp('depfix-done.json'), null);
+		if (done != null) {
+			fs.unlink(tmp('depfix-done.json'));
+			const d = fixDone(st, VERSION, done);
+			st = d.st;
+			writeJson(etc('depfix.json'), st);
+			for (let x in d.notes) x.err ? errNote('other', x.msg) : log(x.msg);
+		}
+		const pid = trim(fs.readfile(cfg.depLock) ?? '');
+		if (pid != '' && exists('/proc/' + pid)) return;   // 上一轮还在装
+		const p = fixPlan(st, h, VERSION, now(), depSeen);
+		depSeen = p.seen;
+		if (!length(p.run)) { if (p.changed) writeJson(etc('depfix.json'), p.st); return; }
+		writeJson(etc('depfix.json'), fixMark(p.st, VERSION, p.run, now()));
+		log('自检发现缺 ' + join('、', p.run) + '，后台补装');
+		system(sprintf('%s --out %s %s >/dev/null 2>&1 </dev/null &', shq(cfg.depFix), shq(tmp('depfix-done.json')), join(' ', p.run)));
+	} catch (e) { log('补装没排上：' + e); }
+}
 function reportFit(r) {
 	if (length(sprintf('%J', r)) <= REPORT_MAX) return r;
 	if (length(r.ctx ?? [])) { r.ctx = []; r.ctxDropped = true; if (length(sprintf('%J', r)) <= REPORT_MAX) return r; }
@@ -929,7 +956,7 @@ function reportFit(r) {
 function reportBuild(id, c) {
 	const m = mono();
 	if (envCache == null || m - envAt >= ENV_GAP) { envCache = envSafe(); envAt = m; }
-	if (m - hcStart >= HC_WAIT) hcCache = hcSafe(id, c);
+	if (m - hcStart >= HC_WAIT) { hcCache = hcSafe(id, c); if (hcCache) depFixStep(hcCache); }
 	const inst = readJson(etc('install.json'), null);   // 安装脚本留的这次安装的情况（install.sh）
 	const on = wifiState(wifiBins(), map(c.nets, n => n.key)) ?? {};
 	const claimed = length(c.parents?.parents ?? []) > 0;
@@ -1279,9 +1306,11 @@ function bell() {
 	let quick = 0;   // 连续几次连上不到 1 分钟就断（主程序升级、重启时会断一次，不算；连着两次才记错误）
 	for (;;) {
 		const id = identity(), host = bellHost();
-		if (id?.registered && id?.key && host && bellWant()) {
+		const sub = getenv('DOTI_MQTT_SUB');
+		// 门铃组件没装上：不去连（不记「门铃连不上」），自检会发现并在后台补装，装上后 30 秒内自己连上
+		if (id?.registered && id?.key && host && bellWant() && (sub || exists(cfg.sys + '/usr/bin/mosquitto_sub'))) {
 			const topic = 'doti/n/' + substr(hmacSha256(id.key, 'doti1|bell'), 0, 16);
-			const p = fs.popen(sprintf("%s -h '%s' -p 1883 -t '%s' -k 120 -q 0 -i 'doti-%s' 2>/dev/null", getenv('DOTI_MQTT_SUB') || 'mosquitto_sub', host, topic, id.id), 'r');
+			const p = fs.popen(sprintf("%s -h '%s' -p 1883 -t '%s' -k 120 -q 0 -i 'doti-%s' 2>/dev/null", sub || 'mosquitto_sub', host, topic, id.id), 'r');
 			if (p) {
 				const t0 = mono();
 				for (let l = p.read('line'); l != null && l != ''; l = p.read('line')) writeText(tmp('bell.now'), '1');
