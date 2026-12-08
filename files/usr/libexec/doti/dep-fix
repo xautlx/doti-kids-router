@@ -2,6 +2,7 @@
 # 补装自检发现缺的组件（管控程序按自检结果在后台调，什么时候补、补几次由管控程序定）：
 #   mqtt  门铃组件 mosquitto-client-nossl（远程命令即时送达）
 #   web   网页服务 uhttpd（小程序和后台都靠它）：没装就装；装着就补上一点守护的两个实例、重启
+#   usign 在线升级验签组件 usign（升级程序靠它确认升级信息是官方发的）
 #   udp   电脑版微信的 UDP 通道组件：交给 socket-fix
 # 先看连不连得上软件源（国内镜像、官方源都连不上就不装，结果记 net=0，管控程序不算一次）；
 # 装包先用本地已有的索引，再经国内镜像（只用临时配置，不改系统的软件源），最后用系统的源。
@@ -48,11 +49,12 @@ has() {
 	case "$1" in
 	mqtt) [ -x "$R/usr/bin/mosquitto_sub" ] ;;
 	web) [ -x "$R/usr/sbin/uhttpd" ] ;;
+	usign) [ -x "$R/usr/bin/usign" ] ;;
 	udp) [ -f "$R/usr/lib/ucode/socket.so" ] || { [ -f "$R/usr/lib/lua/nixio.so" ] && [ -x "$R/usr/bin/lua" ]; } ;;
 	*) return 1 ;;
 	esac
 }
-pkg() { case "$1" in mqtt) echo mosquitto-client-nossl ;; web) echo uhttpd ;; esac; }
+pkg() { case "$1" in mqtt) echo mosquitto-client-nossl ;; web) echo uhttpd ;; usign) echo usign ;; esac; }
 
 # 软件源连不连得上（任意一个镜像或官方源能打开就算）
 online() {
@@ -118,7 +120,7 @@ need_net=0
 for k in "$@"; do has "$k" || need_net=1; done
 [ "$need_net" = 1 ] && ! online && net=0
 for k in "$@"; do
-	case "$k" in mqtt|web|udp) ;; *) continue ;; esac
+	case "$k" in mqtt|web|usign|udp) ;; *) continue ;; esac
 	if [ "$k" = udp ]; then
 		# socket-fix 自己经镜像装、装上后重新启动服务；这里不受它 3 天一次的限制，也不用等开机
 		out=""

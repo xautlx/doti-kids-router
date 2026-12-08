@@ -1,7 +1,8 @@
 // 运行自检（报到带 hc，云端存在设备上，新装的有缺项时告警）：关键组件和功能在不在、起没起来。
 // 只有组件名和状态，不含家里设备的任何信息。依赖由调用方传入，方便测试：
 //   o = { stat(path) → 真假, sh(cmd) → 输出, ubus, nft, wdrv 无线驱动（逗号分隔）,
-//         adminWant 家长 WiFi 配了几个（开着的）, adminUp 实际起来几个, kidsWant 开着的孩子网络数, kidsUp 实际起来的孩子网络数 }
+//         adminWant 家长 WiFi 配了几个（开着的）, adminUp 实际起来几个, kidsWant 开着的孩子网络数, kidsUp 实际起来的孩子网络数,
+//         updVer 在用的升级程序版本（空串 = 没装上） }
 // 回 { bad: [缺项], opt: [可选组件没装上的] }，都按名字排序
 'use strict';
 
@@ -29,9 +30,17 @@ export function webOk(text, ports) {
 	return true;
 };
 
+// 升级程序比 2.2.0 老（没有内置验签）；没装上（空串）、认不出的不算
+export function updOld(v) {
+	const m = match(v ?? '', /^([0-9]+)\.([0-9]+)/);
+	return !!m && (+m[1] < 2 || (+m[1] == 2 && +m[2] < 2));
+};
+
 export function check(o) {
 	const bad = [], opt = [];
 	if (!o.stat('/usr/bin/mosquitto_sub')) push(bad, 'mqtt');            // 门铃组件（远程命令即时送达）
+	// 验签组件：升级程序 2.2.0 起自带验签，没有 usign 只是慢，算可选；更老的升级程序没有它就升级不了，算缺项
+	if (!o.stat('/usr/bin/usign')) push(updOld(o.updVer) ? bad : opt, 'usign');
 	if (!webOk(o.sh(o.ubus + " -t 3 call service list '{\"name\":\"uhttpd\"}' 2>/dev/null"))) push(bad, 'web');
 	if (trim(o.sh(o.nft + ' list table inet doti >/dev/null 2>&1; echo $?')) != '0') push(bad, 'nft');
 	if (wdrvBad(o.wdrv)) push(bad, 'wdrv');
@@ -42,13 +51,14 @@ export function check(o) {
 };
 
 // ---------- 补装：自检发现缺的组件，后台自动补装（dep-fix） ----------
-// 能补的只有装包能解决的三项：门铃组件、网页服务、电脑版微信通道组件。
+// 能补的只有装包能解决的四项：门铃组件、网页服务、在线升级验签组件、电脑版微信通道组件。
 // need：连着看到几次才补（网页服务可能正好在重启，看到两次再动手）；max：同一版本最多补几次，到了就不再自动补，等下一个版本。
 // 换版本（新装、升级）次数清零：新版本装好后的第一次自检（启动 3 分钟）就补，之后按 GAPS 拉长间隔，
 // 头一天密集（10 分钟、30 分钟、1、2、4 小时），之后每 6 小时一次
 export const FIX = {
 	mqtt: { need: 1, max: 20, name: '门铃组件' },
 	web: { need: 2, max: 20, name: '网页服务' },
+	usign: { need: 1, max: 20, name: '在线升级验签组件' },
 	udp: { need: 1, max: 6, name: '电脑版微信通道组件' },
 };
 export const GAPS = [ 600, 1800, 3600, 7200, 14400, 21600 ];

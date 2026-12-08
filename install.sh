@@ -59,7 +59,7 @@ upd_step() {
 		cp "$UF" "$TMP/${UF##*/}" && inst "$TMP/${UF##*/}" >/dev/null 2>&1
 	fi
 	if [ -x "$UPD_BIN" ]; then say "✓ 升级程序已装好"; return 0; fi
-	say "⚠ 升级程序没装上（常见原因：缺依赖 usign、软件源连不上或空间不够）。一点守护照常工作，会自己每天报到，并在之后自动再试安装。"
+	say "⚠ 升级程序没装上（常见原因：软件源连不上或空间不够）。一点守护照常工作，会自己每天报到，并在之后自动再试安装。"
 	if [ "$PM" = apk ]; then say "  也可以手工补装：apk add --allow-untrusted $UF"
 	else say "  也可以手工补装：opkg update && opkg install $UF"; fi
 }
@@ -193,14 +193,27 @@ inst_note() {
 	mkdir -p "$ETCD" && printf '{"at":%s,"dur":%s,"ver":"%s","pm":"%s","via":"%s","wdrv":"%s"}\n' \
 		"$(date +%s)" "$(( $(date +%s) - ${START:-$(date +%s)} ))" "$1" "$PM" "$via" "$WDRV" > "$ETCD/install.json"
 }
-# 门铃组件（mosquitto-client-nossl）是主程序的依赖，但有的 opkg（如 Kwrt 带的）缺依赖也照样装上主程序：装完再看一眼，没有就单独补装一次。
-# 还是没有不算安装失败：在家管理照常，远程操作要等兜底同步（最长 30 分钟）；服务起来后自检会发现，在后台自动再补
-bell_step() {
-	[ -x "${DOTI_MQTT_BIN:-/usr/bin/mosquitto_sub}" ] && return 0
-	say "门铃组件（mosquitto-client-nossl）没装上，再装一次……"
-	if inst mosquitto-client-nossl >/dev/null 2>&1 && [ -x "${DOTI_MQTT_BIN:-/usr/bin/mosquitto_sub}" ]; then say "  已装好"; return 0; fi
-	say "  还是没装上：在家管理不受影响，远程操作会慢一些（最长 30 分钟生效）；路由器之后会在后台自动再补装"
+# 装完逐项复查要用的组件：有的 opkg（如 Kwrt 带的）缺依赖也照样报装好，缺的单独补装一次。
+# 还是没有不算安装失败（服务起来后自检会发现，在后台自动再补），只说清楚影响：
+#   门铃组件 mosquitto_sub：远程操作要等兜底同步（最长 30 分钟）
+#   网页服务 uhttpd：小程序在家管理用不了（补装上后配好一点守护的两个实例）
+#   验签组件 usign：在线升级照常（升级程序自带验签，没有 usign 时用自带的，慢一些）
+dep_one() {   # dep_one 命令 包名 名称 还缺时的影响
+	[ -x "$1" ] && return 0
+	say "$3（$2）没装上，再装一次……"
+	if inst "$2" >/dev/null 2>&1 && [ -x "$1" ]; then say "  已装好"; return 0; fi
+	say "  还是没装上：$4；路由器之后会在后台自动再补装"
 	return 1
+}
+deps_step() {
+	r=0
+	dep_one "${DOTI_MQTT_BIN:-/usr/bin/mosquitto_sub}" mosquitto-client-nossl 门铃组件 "在家管理不受影响，远程操作会慢一些（最长 30 分钟生效）" || r=1
+	w=""; [ -x "${DOTI_UHTTPD_BIN:-/usr/sbin/uhttpd}" ] || w=1
+	if dep_one "${DOTI_UHTTPD_BIN:-/usr/sbin/uhttpd}" uhttpd 网页服务 "小程序在家管理暂时用不了"; then
+		[ -n "$w" ] && DOTI_INSTALL_TMP=/nonexistent "${DOTI_DEP_FIX:-/usr/libexec/doti/dep-fix}" --out "$TMP/depfix.json" web >/dev/null 2>&1
+	else r=1; fi
+	dep_one "${DOTI_USIGN_BIN:-/usr/bin/usign}" usign 在线升级验签组件 "不影响使用，在线升级用一点守护自带的验签（慢一些）" || r=1
+	return $r
 }
 # 只要函数（测试用）
 [ "${DOTI_INSTALL_LIB:-}" = 1 ] && return 0 2>/dev/null
@@ -222,7 +235,7 @@ elif command -v apk >/dev/null 2>&1; then PM=apk
 else die "没找到软件包管理器（opkg 或 apk），这个系统装不了"; fi
 nft -v >/dev/null 2>&1 || command -v fw4 >/dev/null 2>&1 || die "这个系统没有 firewall4（nftables），一点守护需要官方 OpenWrt 22.03 及以上"
 free=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')
-[ -n "$free" ] && [ "$free" -lt 800 ] && die "路由器剩余空间只有 ${free}KB，至少要 800KB（一点守护和它要的门铃组件 mosquitto-client-nossl；最低配置 16MB 闪存、64MB 内存）"
+[ -n "$free" ] && [ "$free" -lt 800 ] && die "路由器剩余空间只有 ${free}KB，至少要 800KB（一点守护和它要的门铃组件 mosquitto-client-nossl）。有的固件自带软件很多、把空间占满了（如 16MB 闪存的路由器刷 Kwrt），可以换成官方 OpenWrt 等精简一些的固件，或卸掉不用的软件包再试"
 
 # 无线驱动：一点守护靠开源无线驱动（mac80211）管 WiFi；联发科闭源驱动（mtwifi 等，常见于 mt798x 民间固件）的 WiFi 功能用不了。
 # 只提示、照样装（屏蔽名单等其他功能也许能用；装上后自检会报给我们，看要不要支持）
@@ -308,7 +321,7 @@ if [ $r != 0 ]; then
 	*) die "安装失败：常见原因是这台路由器的软件源里没有门铃组件 mosquitto-client-nossl，或空间不够（最低 16MB 闪存、64MB 内存，这样的路由器暂不支持）。请把上面的出错信息发给客服（小程序「一点守护」→「联系客服」）" ;;
 	esac
 fi
-bell_step
+deps_step
 # 6 升级程序
 upd_step
 # 电脑版微信要用的 UDP 通道组件（可选）：先装 ucode 的 socket 模块（24.10 起官方源有）；老系统源里没有就装 LuCI 的 nixio

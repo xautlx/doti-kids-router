@@ -3,7 +3,7 @@
 'use strict';
 import * as fs from 'fs';
 
-const VERSION = '2.1.1';
+const VERSION = '2.2.0';
 const PKG = 'doti-kids-router', UPKG = 'doti-kids-router-updater';
 const cfg = {
 	dir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
@@ -53,8 +53,9 @@ function writeJson(f, o) { fs.writefile(f + '.tmp', sprintf('%J', o)); fs.rename
 function rnd() { const f = fs.open('/dev/urandom', 'r'), b = f.read(2); f.close(); return (ord(b, 0) * 256 + ord(b, 1)) / 65535.0; }
 function mtime(f) { const s = fs.stat(f); return s ? s.mtime : 0; }
 function today(t) { const lt = localtime(t); return sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday); }
-// 自己出的错（DSN 270）：按天计数（今天、昨天），随心跳报；只有几个固定的键，出任何错都不影响升级
-const UERR_KEYS = ['dl', 'sig', 'fail', 'rollback', 'self', 'step', 'ck'];
+// 自己出的错（DSN 270）：按天计数（今天、昨天），随心跳报；只有几个固定的键，出任何错都不影响升级。
+// nousign 不算错：系统没有 usign、用了内置验签（每份新的升级信息记一次）
+const UERR_KEYS = ['dl', 'sig', 'nousign', 'fail', 'rollback', 'self', 'step', 'ck'];
 function uerr(k) {
 	try {
 		const d = today(now()), x = readJson(F('uerr.json'), null), o = {};
@@ -140,6 +141,226 @@ function hmacSha256(key, msg) {
 	return hex(sha256raw(opad + sha256raw(ipad + msg)));
 }
 
+// ---------- 内置验签（Ed25519，和 usign 同一算法、同一文件格式）：系统没有 usign 时用 ----------
+// SHA-512 用两段 32 位拼 64 位；域 GF(2^255-19) 按 TweetNaCl 的写法拆成 16 段、每段 16 位，乘积都在 64 位整数范围内。
+// 验的是公开数据，不需要常数时间。慢的路由器上一次要一两分钟，验过的会记下来不重算
+const ED = (function() {
+	function sl(a, s, e) { const o = []; e = e ?? length(a); for (let i = s ?? 0; i < e; i++) push(o, a[i]); return o; }
+	const K5 = [
+	0x428a2f98, 0xd728ae22, 0x71374491, 0x23ef65cd, 0xb5c0fbcf, 0xec4d3b2f, 0xe9b5dba5, 0x8189dbbc,
+	0x3956c25b, 0xf348b538, 0x59f111f1, 0xb605d019, 0x923f82a4, 0xaf194f9b, 0xab1c5ed5, 0xda6d8118,
+	0xd807aa98, 0xa3030242, 0x12835b01, 0x45706fbe, 0x243185be, 0x4ee4b28c, 0x550c7dc3, 0xd5ffb4e2,
+	0x72be5d74, 0xf27b896f, 0x80deb1fe, 0x3b1696b1, 0x9bdc06a7, 0x25c71235, 0xc19bf174, 0xcf692694,
+	0xe49b69c1, 0x9ef14ad2, 0xefbe4786, 0x384f25e3, 0x0fc19dc6, 0x8b8cd5b5, 0x240ca1cc, 0x77ac9c65,
+	0x2de92c6f, 0x592b0275, 0x4a7484aa, 0x6ea6e483, 0x5cb0a9dc, 0xbd41fbd4, 0x76f988da, 0x831153b5,
+	0x983e5152, 0xee66dfab, 0xa831c66d, 0x2db43210, 0xb00327c8, 0x98fb213f, 0xbf597fc7, 0xbeef0ee4,
+	0xc6e00bf3, 0x3da88fc2, 0xd5a79147, 0x930aa725, 0x06ca6351, 0xe003826f, 0x14292967, 0x0a0e6e70,
+	0x27b70a85, 0x46d22ffc, 0x2e1b2138, 0x5c26c926, 0x4d2c6dfc, 0x5ac42aed, 0x53380d13, 0x9d95b3df,
+	0x650a7354, 0x8baf63de, 0x766a0abb, 0x3c77b2a8, 0x81c2c92e, 0x47edaee6, 0x92722c85, 0x1482353b,
+	0xa2bfe8a1, 0x4cf10364, 0xa81a664b, 0xbc423001, 0xc24b8b70, 0xd0f89791, 0xc76c51a3, 0x0654be30,
+	0xd192e819, 0xd6ef5218, 0xd6990624, 0x5565a910, 0xf40e3585, 0x5771202a, 0x106aa070, 0x32bbd1b8,
+	0x19a4c116, 0xb8d2d0c8, 0x1e376c08, 0x5141ab53, 0x2748774c, 0xdf8eeb99, 0x34b0bcb5, 0xe19b48a8,
+	0x391c0cb3, 0xc5c95a63, 0x4ed8aa4a, 0xe3418acb, 0x5b9cca4f, 0x7763e373, 0x682e6ff3, 0xd6b2b8a3,
+	0x748f82ee, 0x5defb2fc, 0x78a5636f, 0x43172f60, 0x84c87814, 0xa1f0ab72, 0x8cc70208, 0x1a6439ec,
+	0x90befffa, 0x23631e28, 0xa4506ceb, 0xde82bde9, 0xbef9a3f7, 0xb2c67915, 0xc67178f2, 0xe372532b,
+	0xca273ece, 0xea26619c, 0xd186b8c7, 0x21c0c207, 0xeada7dd6, 0xcde0eb1e, 0xf57d4f7f, 0xee6ed178,
+	0x06f067aa, 0x72176fba, 0x0a637dc5, 0xa2c898a6, 0x113f9804, 0xbef90dae, 0x1b710b35, 0x131c471b,
+	0x28db77f5, 0x23047d84, 0x32caab7b, 0x40c72493, 0x3c9ebe0a, 0x15c9bebc, 0x431d67c4, 0x9c100d4c,
+	0x4cc5d4be, 0xcb3e42b6, 0x597f299c, 0xfc657e2a, 0x5fcb6fab, 0x3ad6faec, 0x6c44198c, 0x4a475817
+	];
+	function sha512(msg) {
+		let h = [0x6a09e667, 0xf3bcc908, 0xbb67ae85, 0x84caa73b, 0x3c6ef372, 0xfe94f82b, 0xa54ff53a, 0x5f1d36f1,
+			0x510e527f, 0xade682d1, 0x9b05688c, 0x2b3e6c1f, 0x1f83d9ab, 0xfb41bd6b, 0x5be0cd19, 0x137e2179];
+		const L = length(msg), b = [];
+		for (let i = 0; i < L; i++) push(b, ord(msg, i));
+		push(b, 0x80);
+		while (length(b) % 128 != 112) push(b, 0);
+		for (let i = 0; i < 8; i++) push(b, 0);
+		const bits = L * 8;
+		for (let i = 7; i >= 0; i--) push(b, (bits >> (i * 8)) & 0xff);
+		const wh = [], wl = [];
+		for (let off = 0; off < length(b); off += 128) {
+			for (let i = 0; i < 16; i++) {
+				const o = off + i * 8;
+				wh[i] = (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+				wl[i] = (b[o + 4] << 24) | (b[o + 5] << 16) | (b[o + 6] << 8) | b[o + 7];
+			}
+			for (let i = 16; i < 80; i++) {
+				// s0 = rotr1 ^ rotr8 ^ shr7 of w[i-15]；s1 = rotr19 ^ rotr61 ^ shr6 of w[i-2]
+				let xh = wh[i - 15], xl = wl[i - 15];
+				const s0h = ((xh >> 1) | (xl << 31)) ^ ((xh >> 8) | (xl << 24)) ^ (xh >> 7);
+				const s0l = ((xl >> 1) | (xh << 31)) ^ ((xl >> 8) | (xh << 24)) ^ ((xl >> 7) | (xh << 25));
+				xh = wh[i - 2]; xl = wl[i - 2];
+				const s1h = ((xh >> 19) | (xl << 13)) ^ ((xl >> 29) | (xh << 3)) ^ (xh >> 6);
+				const s1l = ((xl >> 19) | (xh << 13)) ^ ((xh >> 29) | (xl << 3)) ^ ((xl >> 6) | (xh << 26));
+				const lo = (s0l & M32) + (s1l & M32) + wl[i - 16] + wl[i - 7];
+				wl[i] = lo & M32;
+				wh[i] = ((s0h & M32) + (s1h & M32) + wh[i - 16] + wh[i - 7] + (lo >> 32)) & M32;
+			}
+			let ah = h[0], al = h[1], bh = h[2], bl = h[3], ch = h[4], cl = h[5], dh = h[6], dl = h[7];
+			let eh = h[8], el = h[9], fh = h[10], fl = h[11], gh = h[12], gl = h[13], hh = h[14], hl = h[15];
+			for (let i = 0; i < 80; i++) {
+				// S1 = rotr14 ^ rotr18 ^ rotr41 (e)；ch = (e&f) ^ (~e&g)
+				const S1h = ((eh >> 14) | (el << 18)) ^ ((eh >> 18) | (el << 14)) ^ ((el >> 9) | (eh << 23));
+				const S1l = ((el >> 14) | (eh << 18)) ^ ((el >> 18) | (eh << 14)) ^ ((eh >> 9) | (el << 23));
+				const chh = (eh & fh) ^ ((eh ^ M32) & gh), chl = (el & fl) ^ ((el ^ M32) & gl);
+				const t1l = hl + (S1l & M32) + chl + K5[i * 2 + 1] + wl[i];
+				const t1h = (hh + (S1h & M32) + chh + K5[i * 2] + wh[i] + (t1l >> 32)) & M32;
+				const t1lo = t1l & M32;
+				// S0 = rotr28 ^ rotr34 ^ rotr39 (a)；maj
+				const S0h = ((ah >> 28) | (al << 4)) ^ ((al >> 2) | (ah << 30)) ^ ((al >> 7) | (ah << 25));
+				const S0l = ((al >> 28) | (ah << 4)) ^ ((ah >> 2) | (al << 30)) ^ ((ah >> 7) | (al << 25));
+				const mjh = (ah & bh) ^ (ah & ch) ^ (bh & ch), mjl = (al & bl) ^ (al & cl) ^ (bl & cl);
+				const t2l = (S0l & M32) + mjl, t2h = ((S0h & M32) + mjh + (t2l >> 32)) & M32, t2lo = t2l & M32;
+				hh = gh; hl = gl; gh = fh; gl = fl; fh = eh; fl = el;
+				const el2 = dl + t1lo; eh = (dh + t1h + (el2 >> 32)) & M32; el = el2 & M32;
+				dh = ch; dl = cl; ch = bh; cl = bl; bh = ah; bl = al;
+				const al2 = t1lo + t2lo; ah = (t1h + t2h + (al2 >> 32)) & M32; al = al2 & M32;
+			}
+			const v = [ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl];
+			for (let i = 0; i < 16; i += 2) {
+				const lo = h[i + 1] + v[i + 1];
+				h[i] = (h[i] + v[i] + (lo >> 32)) & M32; h[i + 1] = lo & M32;
+			}
+		}
+		const out = [];
+		for (let x in h) push(out, (x >> 24) & 0xff, (x >> 16) & 0xff, (x >> 8) & 0xff, x & 0xff);
+		return out;
+	}
+
+	// ---------- 域 GF(2^255-19)：16 段，每段 16 位 ----------
+	function gf(a) { const o = []; for (let i = 0; i < 16; i++) o[i] = a?.[i] ?? 0; return o; }
+	const gf0 = gf(), gf1 = gf([1]);
+	const D2 = [0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406];
+	const Dc = [0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203];
+	const X = [0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169];
+	const Y = [0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666];
+	const I = [0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83];
+
+	function car(o) {
+		for (let i = 0; i < 16; i++) {
+			o[i] += 65536;
+			const c = o[i] >> 16;
+			if (i < 15) o[i + 1] += c - 1; else o[0] += 38 * (c - 1);
+			o[i] -= c << 16;
+		}
+	}
+	function A(a, b) { const o = []; for (let i = 0; i < 16; i++) o[i] = a[i] + b[i]; return o; }
+	function Z(a, b) { const o = []; for (let i = 0; i < 16; i++) o[i] = a[i] - b[i]; return o; }
+	function Mul(a, b) {
+		const t = [];
+		for (let i = 0; i < 31; i++) t[i] = 0;
+		for (let i = 0; i < 16; i++) { const x = a[i]; for (let j = 0; j < 16; j++) t[i + j] += x * b[j]; }
+		for (let i = 0; i < 15; i++) t[i] += 38 * t[i + 16];
+		const o = sl(t, 0, 16);
+		car(o); car(o);
+		return o;
+	}
+	function Sq(a) { return Mul(a, a); }
+	function inv(i) { let c = i; for (let a = 253; a >= 0; a--) { c = Sq(c); if (a != 2 && a != 4) c = Mul(c, i); } return c; }
+	function pow2523(i) { let c = i; for (let a = 250; a >= 0; a--) { c = Sq(c); if (a != 1) c = Mul(c, i); } return c; }
+	function pack(n) {
+		const t = sl(n);
+		car(t); car(t); car(t);
+		for (let j = 0; j < 2; j++) {
+			const m = [];
+			m[0] = t[0] - 0xffed;
+			for (let i = 1; i < 15; i++) { m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1); m[i - 1] &= 0xffff; }
+			m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+			const b = (m[15] >> 16) & 1;
+			m[14] &= 0xffff;
+			if (!b) for (let i = 0; i < 16; i++) t[i] = m[i];
+		}
+		const o = [];
+		for (let i = 0; i < 16; i++) { o[2 * i] = t[i] & 0xff; o[2 * i + 1] = (t[i] >> 8) & 0xff; }
+		return o;
+	}
+	function eq32(a, b) { for (let i = 0; i < 32; i++) if (a[i] != b[i]) return false; return true; }
+	function neq(a, b) { return !eq32(pack(a), pack(b)); }
+	function par(a) { return pack(a)[0] & 1; }
+	function unpack(n) { const o = []; for (let i = 0; i < 16; i++) o[i] = n[2 * i] + (n[2 * i + 1] << 8); o[15] &= 0x7fff; return o; }
+
+	// ---------- 点（扩展坐标 [X, Y, Z, T]） ----------
+	function add(p, q) {
+		let a = Mul(Z(p[1], p[0]), Z(q[1], q[0])), b = Mul(A(p[0], p[1]), A(q[0], q[1]));
+		let c = Mul(Mul(p[3], q[3]), D2), d = Mul(p[2], q[2]);
+		d = A(d, d);
+		const e = Z(b, a), f = Z(d, c), g = A(d, c), h = A(b, a);
+		return [Mul(e, f), Mul(h, g), Mul(g, f), Mul(e, h)];
+	}
+	// [s]q：s 是 32 字节小端（公开数据，不用常数时间）
+	function scalarmult(q, s) {
+		let p = [gf0, gf1, gf1, gf0];
+		for (let i = 255; i >= 0; i--) {
+			p = add(p, p);
+			if ((s[i >> 3] >> (i & 7)) & 1) p = add(p, q);
+		}
+		return p;
+	}
+	function packPoint(p) {
+		const zi = inv(p[2]), tx = Mul(p[0], zi), ty = Mul(p[1], zi), r = pack(ty);
+		r[31] ^= par(tx) << 7;
+		return r;
+	}
+	// 公钥解成点并取负（验签算 [s]B - [h]A 用）；不在曲线上回 null
+	function unpackneg(pk) {
+		const r2 = gf1, r1 = unpack(pk);
+		let num = Sq(r1), den = Mul(num, Dc);
+		num = Z(num, r2); den = A(r2, den);
+		const den2 = Sq(den), den4 = Sq(den2), den6 = Mul(den4, den2);
+		let t = Mul(Mul(den6, num), den);
+		t = pow2523(t);
+		t = Mul(Mul(Mul(t, num), den), den);
+		let r0 = Mul(t, den);
+		let chk = Mul(Sq(r0), den);
+		if (neq(chk, num)) r0 = Mul(r0, I);
+		chk = Mul(Sq(r0), den);
+		if (neq(chk, num)) return null;
+		if (par(r0) == (pk[31] >> 7)) r0 = Z(gf0, r0);
+		return [r0, r1, r2, Mul(r0, r1)];
+	}
+	// 64 字节小端数 mod L
+	const LL = [0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+	function modL(x) {
+		for (let i = 63; i >= 32; i--) {
+			let carry = 0, j = i - 32;
+			for (; j < i - 12; j++) { x[j] += carry - 16 * x[i] * LL[j - (i - 32)]; carry = (x[j] + 128) >> 8; x[j] -= carry << 8; }
+			x[j] += carry; x[i] = 0;
+		}
+		let carry = 0;
+		for (let j = 0; j < 32; j++) { x[j] += carry - (x[31] >> 4) * LL[j]; carry = x[j] >> 8; x[j] &= 255; }
+		for (let j = 0; j < 32; j++) x[j] -= carry * LL[j];
+		const r = [];
+		for (let i = 0; i < 32; i++) { x[i + 1] += x[i] >> 8; r[i] = x[i] & 255; }
+		return r;
+	}
+	function bytes(s) { const o = []; for (let i = 0; i < length(s); i++) push(o, ord(s, i)); return o; }
+	function str(a) { let s = ''; for (let x in a) s += chr(x); return s; }
+	// s < L（拒绝可塑签名）
+	function sOk(s) { for (let i = 31; i >= 0; i--) { if (s[i] < LL[i]) return true; if (s[i] > LL[i]) return false; } return false; }
+
+	function verify(pk, msg, sig) {
+		if (length(pk) != 32 || length(sig) != 64) return false;
+		const P = bytes(pk), Sg = bytes(sig), R = sl(Sg, 0, 32), s = sl(Sg, 32);
+		if (!sOk(s)) return false;
+		const q = unpackneg(P);
+		if (!q) return false;
+		const h = modL(sha512(substr(sig, 0, 32) + pk + msg));
+		const p = add(scalarmult(q, h), scalarmult([X, Y, gf1, Mul(X, Y)], s));
+		return eq32(packPoint(p), R);
+	}
+	// usign 文件第二行是 base64：公钥 'Ed' + 指纹 8 + 公钥 32，签名 'Ed' + 指纹 8 + 签名 64；指纹要对上
+	function b64line(text) { const l = split(trim(text ?? ''), '\n'); return length(l) >= 2 && index(l[0], 'untrusted comment: ') == 0 ? b64dec(trim(l[1])) : null; }
+	return {
+		sha512,
+		usignVerify: function(pubText, sigText, msg) {
+			const p = b64line(pubText), s = b64line(sigText);
+			if (p == null || s == null || length(p) != 42 || length(s) != 74 || substr(p, 0, 2) != 'Ed' || substr(s, 0, 2) != 'Ed' || substr(p, 2, 8) != substr(s, 2, 8)) return false;
+			return verify(substr(p, 10, 32), msg, substr(s, 10, 64));
+		}
+	};
+})();
+
 // ---------- 包管理器 ----------
 // OpenWrt 25.x 起用 apk，以前用 opkg；本地包、下载的文件、校验值都按格式分
 function pm() {
@@ -155,7 +376,20 @@ function pkgOf(o) {
 // 本地包：current 是装着的版本（回滚用），prev 是再上一个
 function cur() { return F('current.' + ext()); }
 function newFile() { return cfg.tmp + '/doti-new.' + ext(); }
-function keepNew(f, v) { fs.rename(cur(), F('prev.' + ext())); fs.writefile(cur(), fs.readfile(f)); writeJson(F('current.json'), { version: v }); }
+function sha256file(f) { const m = match(sh('sha256sum ' + shq(f) + ' 2>/dev/null'), /^([0-9a-f]{64})/); return m ? m[1] : ''; }
+// 存成回滚用的包：写完核对 sha256，记进 current.json；写坏了（闪存满等）就删掉，下次报到让云端补发
+function keepPkg(f, v, sha) {
+	fs.writefile(cur(), fs.readfile(f));
+	if (sha256file(cur()) != sha) { fs.unlink(cur()); fs.unlink(F('current.json')); log('回滚用的包没存好，下次报到再取'); return; }
+	writeJson(F('current.json'), { version: v, sha256: sha });
+}
+function keepNew(f, v) { const sha = sha256file(f); fs.rename(cur(), F('prev.' + ext())); keepPkg(f, v, sha); }
+// 本地回滚包可用：版本对得上，记了 sha256 的还要和文件一致（老版本存的没记，只看版本）
+function curOk(v) {
+	const c = readJson(F('current.json'), null);
+	if (!fs.stat(cur()) || c?.version != v) return false;
+	return c.sha256 == null || sha256file(cur()) == c.sha256;
+}
 // apk 装本地包也会先下载全部软件源索引（官方源在国内要一两分钟），先不联网装，缺依赖再联网
 // opkg 装本地包要的依赖本机没有（新版本加了依赖，路由器上又没有软件源列表）会装不上：更新软件源列表再装，
 // 官方源在国内偶尔下载失败，最多再试两次
@@ -165,7 +399,8 @@ function pkgInstall(f) {
 		if (system(cmd) == 0) return true;
 		for (let i = 1; i <= 2; i++) {
 			log(sprintf('装不上（可能缺依赖），更新软件源列表后再装（第 %d 次）', i));
-			system(cfg.opkg + ' update >/dev/null 2>&1');
+			// 软件源连不上时 opkg update 可能卡很久：限 5 分钟
+			system(sprintf('(%s update >/dev/null 2>&1 & p=$!; (sleep 300; kill $p) >/dev/null 2>&1 & w=$!; wait $p; kill $w) >/dev/null 2>&1', cfg.opkg));
 			if (system(cmd) == 0) return true;
 		}
 		return false;
@@ -212,14 +447,49 @@ function clockFix(cloudNow) {
 
 // ---------- 验签、下载 ----------
 function pubkey() { return getenv('DOTI_UPD_PUB') || cfg.share + '/doti-release.pub'; }
+// 系统有没有 usign：有就用它（快）；没有（Kwrt 等固件不带）用内置验签
+function haveUsign() { return index(cfg.usign, '/') >= 0 ? !!fs.stat(cfg.usign) : system('command -v ' + shq(cfg.usign) + ' >/dev/null 2>&1') == 0; }
+// 验签结果记下来（sigok.json）：云端每次报到给同一份目标版本，慢路由器上内置验签不重算。
+// 键是（公钥 + 升级信息 + 签名）的摘要：换了公钥，旧结果自然对不上，要重新验。
+// ok：验过的最近 8 份；bad：内置验签没通过的最近 8 份和时间，1 天内同一份不再重算（坏回包不会每次报到都占一两分钟 CPU），过了 1 天再验一次
+const SIG_KEEP = 8, SIG_BAD_TTL = 86400;
+function sigCache() {
+	const c = readJson(F('sigok.json'), null);
+	return { ok: type(c?.ok) == 'array' ? c.ok : [], bad: type(c?.bad) == 'array' ? filter(c.bad, b => type(b) == 'array' && length(b) == 2) : [] };
+}
+function sigSave(c) {
+	while (length(c.ok) > SIG_KEEP) shift(c.ok);
+	while (length(c.bad) > SIG_KEEP) shift(c.bad);
+	fs.mkdir(cfg.dir, 0700);
+	writeJson(F('sigok.json'), c);
+}
+function sigOk(x) {
+	const pub = fs.readfile(pubkey());
+	if (pub == null || pub == '') { log('读不到发布公钥 ' + pubkey()); return false; }
+	const k = hex(sha256raw(pub + '\n' + x.info + '\n' + x.sig)), c = sigCache(), t = now();
+	if (index(c.ok, k) >= 0) return true;
+	for (let b in c.bad) if (b[0] == k && t - b[1] >= 0 && t - b[1] < SIG_BAD_TTL) return false;
+	let ok = false;
+	if (haveUsign()) {
+		const m = cfg.tmp + '/doti-update-info', s = m + '.sig';
+		fs.writefile(m, x.info); fs.writefile(s, x.sig);
+		ok = system(sprintf('%s -V -q -m %s -x %s -p %s >/dev/null 2>&1', cfg.usign, shq(m), shq(s), shq(pubkey()))) == 0;
+		fs.unlink(m); fs.unlink(s);
+		if (ok) { push(c.ok, k); sigSave(c); }
+		return ok;
+	}
+	uerr('nousign');
+	log('系统没有 usign，用内置验签（慢的路由器上要一两分钟）');
+	ok = ED.usignVerify(pub, x.sig, x.info);
+	c.bad = filter(c.bad, b => b[0] != k);
+	if (ok) push(c.ok, k); else push(c.bad, [ k, t ]);
+	sigSave(c);
+	return ok;
+}
 // 签名的信息 { info: "<JSON 文本>", sig: "<usign 签名文件内容>" } → 解开的对象
 function signed(x) {
 	if (type(x?.info) != 'string' || type(x?.sig) != 'string' || length(x.info) > 4096 || length(x.sig) > 512) return null;
-	const m = cfg.tmp + '/doti-update-info', s = m + '.sig';
-	fs.writefile(m, x.info); fs.writefile(s, x.sig);
-	const ok = system(sprintf('%s -V -q -m %s -x %s -p %s >/dev/null 2>&1', cfg.usign, shq(m), shq(s), shq(pubkey()))) == 0;
-	fs.unlink(m); fs.unlink(s);
-	if (!ok) { uerr('sig'); log('升级信息验签不对，丢弃'); return null; }
+	if (!sigOk(x)) { uerr('sig'); log('升级信息验签不对，丢弃'); return null; }
 	let o = null;
 	try { o = json(x.info); } catch (e) { return null; }
 	const okUrl = u => type(u) == 'string' && length(u) <= 512 && !!match(u, /^https:\/\/[^ '"]+$/);
@@ -231,7 +501,6 @@ function signed(x) {
 		!match(o.apk.sha256 ?? '', /^[0-9a-f]{64}$/) || type(o.apk.size) != 'int' || o.apk.size <= 0 || o.apk.size > 4 * 1024 * 1024)) return null;
 	return o;
 }
-function sha256file(f) { const m = match(sh('sha256sum ' + shq(f) + ' 2>/dev/null'), /^([0-9a-f]{64})/); return m ? m[1] : ''; }
 // 下载地址按顺序
 function sources(o, p) {
 	const out = [];
@@ -277,7 +546,8 @@ function failOpen() {
 	for (let t in TABLES) system(sprintf('%s delete table inet %s >/dev/null 2>&1', cfg.nft, t));
 }
 function mainStart() { system(sprintf('%s start >/dev/null 2>&1', shq(cfg.initd))); }
-function rulesOn() { return system(sprintf('%s list table inet doti_limit >/dev/null 2>&1', cfg.nft)) == 0; }
+// 一点守护的规则表还在不在（任何一张：限速、统计、屏蔽 DNS 转发卡住都会影响孩子上网）
+function rulesOn() { for (let t in TABLES) if (system(sprintf('%s list table inet %s >/dev/null 2>&1', cfg.nft, t)) == 0) return true; return false; }
 function uptime() { const u = fs.readfile(getenv('DOTI_UPTIME') || '/proc/uptime'); return u != null ? +split(u, ' ')[0] : 0; }
 
 // ---------- 体检、回滚 ----------
@@ -315,7 +585,7 @@ function markBad(v) { const b = bad(); if (index(b, v) < 0) push(b, v); writeJso
 function rollback(prev, to, why) {
 	uerr('rollback');
 	markBad(to);
-	if (!fs.stat(cur())) { failOpen(); result(prev, to, 'fail', why + '；没有本地旧包，没法回滚，已放开网络'); return; }
+	if (!curOk(prev)) { failOpen(); result(prev, to, 'fail', why + '；没有可用的本地旧包（没有、版本不对或校验不对），没法回滚，已放开网络'); return; }
 	const t0 = now();
 	fs.unlink(cfg.run + '/confirm');
 	failOpen();
@@ -327,7 +597,7 @@ function rollback(prev, to, why) {
 }
 
 // ---------- 安装 ----------
-function haveCurrent() { return !!fs.stat(cur()) && readJson(F('current.json'), null)?.version == installed(); }
+function haveCurrent() { return curOk(installed()); }
 function install(o) {
 	const prev = installed(), p = pkgOf(o);
 	if (o.version == prev) return;
@@ -345,6 +615,8 @@ function install(o) {
 	fs.unlink(F('dlfail.json'));
 	const t0 = now();
 	writeJson(F('state.json'), { prev, to: o.version, at: t0 });
+	// 断电收尾靠它：没写上（闪存满、只读）就不开始装
+	if (readJson(F('state.json'), null)?.to != o.version) { uerr('fail'); fs.unlink(f); result(prev, o.version, 'fail', '写不了升级状态文件（闪存满或只读）'); return; }
 	fs.unlink(cfg.run + '/confirm');
 	log(sprintf('开始升级 %s → %s（先停管控、放开网络）', prev, o.version));
 	failOpen();
@@ -371,31 +643,34 @@ function finishPending() {
 }
 function inWindow() { const lt = localtime(now()); return lt.hour >= 2 && lt.hour < 6; }
 // 处理云端给的目标版本
-function plan(target) {
+// later：同一回包里还有升级程序新副本要换时先不装（先换升级程序，主程序由新副本装），只排进待装
+function plan(target, later) {
 	const o = signed(target);
 	if (!o || o.pkg != PKG) return;
 	const floor = fs.readfile(F('floor')) ?? '0';
 	if (o.minVersion && vcmp(o.minVersion, floor) > 0) fs.writefile(F('floor'), o.minVersion);
-	if (o.version == installed() || index(bad(), o.version) >= 0 || vcmp(o.version, fs.readfile(F('floor')) ?? '0') < 0) { fs.unlink(F('pending.json')); return; }
+	// 只往高版本升，不按云端降级（出了问题发更高的修复版；新版本装坏了由本地的回滚包退回）
+	if (vcmp(o.version, installed()) <= 0 || index(bad(), o.version) >= 0 || vcmp(o.version, fs.readfile(F('floor')) ?? '0') < 0) { fs.unlink(F('pending.json')); return; }
 	writeJson(F('pending.json'), target);
-	if (o.urgent === true || inWindow()) { if (install(o) != 'retry') fs.unlink(F('pending.json')); }
+	if (!later && (o.urgent === true || inWindow())) { if (install(o) != 'retry') fs.unlink(F('pending.json')); }
 }
 // 取回当前版本的包（回滚用）
 function keepCurrent(c) {
 	const o = signed(c), p = o ? pkgOf(o) : null;
-	if (!o || !p || o.version != installed() || haveCurrent()) return;
+	if (!o || o.pkg != PKG || !p || o.version != installed() || haveCurrent()) return;
 	const f = cfg.tmp + '/doti-cur.' + ext();
 	if (!download(o, f, p)) { log('取当前版本的包失败'); return; }
-	fs.writefile(cur(), fs.readfile(f)); fs.unlink(f);
-	writeJson(F('current.json'), { version: o.version });
-	log('已取回当前版本的包（回滚用）');
+	keepPkg(f, o.version, p.sha256); fs.unlink(f);
+	if (haveCurrent()) log('已取回当前版本的包（回滚用）');
 }
 
 // ---------- 自己的两份副本 ----------
 function slotDir(s) { return F('slot-' + s); }
 function selfUpdate(u) {
 	const o = signed(u);
-	if (!o || o.pkg != UPKG || o.version == VERSION) return false;
+	// 只往高版本换，不自动降级：云端发布的升级程序比自己旧时（测试装了新版、发布退回旧版）不换，免得缺 usign 的系统被换回没有自带验签的版本、从此升不上来。
+	// 新副本起不来由启动器换回旧副本；新版本有问题就发更高的修复版
+	if (!o || o.pkg != UPKG || vcmp(o.version, VERSION) <= 0) return false;
 	const act = trim(fs.readfile(F('active')) ?? ''), other = act == 'a' ? 'b' : 'a';
 	fs.mkdir(slotDir(other), 0700);
 	const f = slotDir(other) + '/doti-update.uc';
@@ -485,7 +760,7 @@ function checkinAndAct() {
 	const r = checkin();
 	if (r) {
 		if (r.current) keepCurrent(r.current);
-		if (r.target) plan(r.target); else fs.unlink(F('pending.json'));
+		if (r.target) plan(r.target, !!r.updater); else fs.unlink(F('pending.json'));
 	}
 	unlock();
 	return r;
@@ -498,7 +773,8 @@ const WD_STALE = 600, WD_RESTARTS = 3;
 function watchdog() {
 	const f = cfg.run + '/watchdog.json', r0 = readJson(f, null), w = type(r0) == 'object' ? r0 : {}, up = uptime(), m = mtime(cfg.run + '/status.json'), day = today(now());
 	if (w.day != day) { w.day = day; w.n = 0; w.o = 0; }
-	if (!m || !rulesOn()) { w.m = m; w.since = up; writeJson(f, w); return; }
+	// 规则在、状态文件一直没有（主程序建了表、写第一份状态前卡住）也算卡住：从看到这样起算 10 分钟
+	if (!rulesOn()) { w.m = m; w.since = up; writeJson(f, w); return; }
 	if (m != w.m) { w.m = m; w.since = up; writeJson(f, w); return; }
 	if (up - (w.since ?? up) < WD_STALE) { writeJson(f, w); return; }
 	failOpen();
@@ -622,10 +898,14 @@ function daemon() {
 			else {
 				log('报到没成功：' + (lastErr ?? '连不上云端或回包不对') + (fails < length(RETRY) ? '，稍后再试' : '，今天先不试了，等下一次'));
 				if (++fails <= length(RETRY)) retryAt = t + int(RETRY[fails - 1] * (0.7 + rnd() * 0.6));
-				else { fails = 0; retryAt = 0; catchUp = 0; ramp.last = age; }   // 这一轮放弃：按节奏等下一次，不连着重试
+				else {   // 这一轮放弃：按节奏等下一次，不连着重试；马上检查升级的请求也就此结束（记成处理过），不然会立刻再来一轮
+					fails = 0; retryAt = 0; catchUp = 0; ramp.last = age;
+					if (want) { writeJson(F('updnow.json'), { v: flag, at: t, gaveUp: true }); log('马上检查升级：报到一直没成功，这次请求先放弃'); }
+				}
 			}
 		}
-		else if (fs.stat(F('pending.json')) && t >= (readJson(F('dlfail.json'), null)?.next ?? 0)) guard('安装', () => {
+		// 待装的只在今天报到过之后装：报到时云端不再给（叫停了）会清掉待装，白天领的任务不会在凌晨抢在当天报到前装上
+		else if (fs.stat(F('pending.json')) && c?.day == today(t) && t >= (readJson(F('dlfail.json'), null)?.next ?? 0)) guard('安装', () => {
 			const p = readJson(F('pending.json'), null);
 			let urgent = false;
 			try { urgent = json(p?.info ?? '{}')?.urgent === true; } catch (e) {}
@@ -638,7 +918,8 @@ function daemon() {
 		if (!fs.stat(cfg.tmp + '/doti-updater.lock')) guard('看门狗', watchdog);   // 升级、回滚时不看（那时本来就停着）
 		if (getenv('DOTI_UPD_ONCE')) break;
 		// 每分钟一圈；中间每 5 秒看一眼要不要马上检查升级，有就提前进下一圈
-		for (let i = 0; i < 12 && !nowWanted(); i++) sleep(5000);
+		// 等报到重试（retryAt）时不提前醒，不然有马上检查升级的请求时会空转
+		for (let i = 0; i < 12 && !(nowWanted() && !retryAt); i++) sleep(5000);
 	}
 	return 0;
 }
@@ -646,6 +927,9 @@ function daemon() {
 // 自检
 function selftest() {
 	if (hmacSha256('key', 'The quick brown fox jumps over the lazy dog') != 'f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8') return 1;
+	let h = '';
+	for (let b in ED.sha512('abc')) h += sprintf('%02x', b);
+	if (h != 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f') return 1;
 	if (!fs.stat(pubkey())) return 1;
 	return 0;
 }

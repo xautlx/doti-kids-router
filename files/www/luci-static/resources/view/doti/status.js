@@ -127,6 +127,12 @@ function healthSection(h, inst) {
 	});
 	var udpOk = !Array.isArray(h.opt) || h.opt.indexOf('udp') < 0;
 	rows.push(row('电脑版微信通道（可选）', udpOk ? good(true, '正常', '') : E('span', { 'class': 'dt-orange', 'style': 'font-weight:600' }, '没装上，只影响电脑版微信在家管理，手机不受影响')));
+	// 验签组件：新升级程序没有它只是慢（可选，橙色）；老升级程序（2.2.0 以前）没有它升级不了（算在问题里，红色）
+	var sigBad = h.bad.indexOf('usign') >= 0, sigOpt = Array.isArray(h.opt) && h.opt.indexOf('usign') >= 0;
+	rows.push(row('在线升级验签组件 usign（可选）', sigBad
+		? [ good(false, '', '有问题'), E('div', { 'class': 'dt-muted', 'style': 'margin-top:4px' }, '没装上，这台的升级程序是老版本，没有它在线升级用不了。重新运行一次安装命令会装上新的升级程序') ]
+		: sigOpt ? E('span', { 'class': 'dt-orange', 'style': 'font-weight:600' }, '没装上，在线升级照常，用一点守护自带的验签（慢一些），后台会自动再补装')
+		: good(true, '正常', '')));
 	if (inst && inst.at) {
 		var src = inst.via == 'mirror' ? '依赖从国内镜像补装' : inst.via == 'sys' ? '依赖从系统自带的软件源补装' : '依赖本来就齐';
 		rows.push(row('这次安装', when(inst.at) + '，用时 ' + (inst.dur || 0) + ' 秒，' + src));

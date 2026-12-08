@@ -24,7 +24,7 @@ import { collect as envCollect } from 'doti.env';
 import { check as hcCheck, fixDone, fixMark, fixPlan } from 'doti.health';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
 
-const VERSION = '2.3.5';
+const VERSION = '2.3.6';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -910,7 +910,7 @@ function hcSafe(id, c) {
 			if (length(filter(fs2, f => up[f.sec]))) ku++;
 		}
 		const h = hcCheck({ stat: p => !!fs.stat(cfg.sys + p), sh, ubus: cfg.ubus, nft: cfg.nft, wdrv: envCache?.wdrv ?? '',
-			adminWant: length(pa), adminUp: length(filter(pa, f => up[f.sec])), kidsWant: kw, kidsUp: ku });
+			adminWant: length(pa), adminUp: length(filter(pa, f => up[f.sec])), kidsWant: kw, kidsUp: ku, updVer: updaterVersion() });
 		try { writeJson(tmp('health.json'), { ...h, at: now(), wdrv: envCache?.wdrv ?? '' }); } catch (e) {}
 		return h;
 	} catch (e) {

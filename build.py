@@ -129,7 +129,7 @@ UFILES = os.path.join(HERE, 'updater', 'files')
 UVERSION = re.search(r"const VERSION = '([^']+)'", open(os.path.join(UFILES, 'usr/share/doti-updater/doti-update.uc')).read()).group(1)
 UCONTROL = f"""Package: {UPKG}
 Version: {UVERSION}-1
-Depends: libc, ucode, ucode-mod-fs, uclient-fetch, ca-bundle, usign
+Depends: libc, ucode, ucode-mod-fs, uclient-fetch, ca-bundle
 Section: net
 Architecture: all
 Maintainer: 一点守护
