@@ -113,7 +113,8 @@ The durations above are only examples — parents set their own.
 
 - Up to 3 kid networks (separate subnets, `10.10.1–3.0/24` by default and moved automatically if that clashes with your upstream network; separate firewall zones; Wi-Fi `DOTI-<code>-01`–`03`) plus the parents' Wi-Fi `DOTI-<code>-ADMIN`; your existing Wi-Fi and LAN are left alone.
 - A timezone still set to UTC becomes Asia/Shanghai; flow offloading is turned off if enabled (otherwise limits and counters don't apply).
-- Missing dependencies are installed (usually just `mosquitto-client-nossl` and a few small libraries), trying mirrors in China first; your package feed configuration isn't changed.
+- On uninstall (bottom of LuCI “Services → Doti”, or `opkg remove doti-kids-router doti-kids-router-updater` / `apk del …`), the WiFi, subnets, firewall and web-server settings added above are removed; the original WiFi that became the parents’ WiFi gets its old name back with no password (as before install); the root password is cleared if Doti set it. Time zone and flow offloading are left as they are.
+- Missing dependencies are installed, trying mirrors in China first (the fastest one is picked) and fetching only the feeds that are needed; your package feed configuration isn't changed. Once the required ones (such as `uhttpd`) are in, you can pair right away; the doorbell client `mosquitto-client-nossl`, `usign` and the UDP channel for PC WeChat are installed in the background afterwards.
 - If root has no password, it's set to the parents' Wi-Fi password after pairing; a password you set yourself is kept.
 - Before pairing, while the password-free parents' Wi-Fi is open (30 minutes), a root account with no password temporarily gets the default password `Passwd4Doti` (so whoever joins that Wi-Fi can't walk into LuCI / SSH); once the parents' Wi-Fi closes, it's blank again. A password you set with `passwd` in the meantime is left alone.
 

@@ -63,6 +63,17 @@ export const FIX = {
 };
 export const GAPS = [ 600, 1800, 3600, 7200, 14400, 21600 ];
 
+// 后台正在补装的项（dep-fix 写在锁文件旁边，items 为空格分开的名字）：从缺项、可选里挪到 fix（「后台补装中」），
+// 不算缺、不告警；补不上的下一轮自检照常算缺
+export function fixing(h, items) {
+	if (type(h) != 'object') return h;
+	const f = filter(split(trim(items ?? ''), /[ \t\n]+/), x => FIX[x] != null);
+	if (!length(f)) return h;
+	const ing = x => index(f, x) >= 0;
+	return { ...h, bad: filter(h.bad ?? [], x => !ing(x)), opt: filter(h.opt ?? [], x => !ing(x)),
+		fix: sort(filter(f, x => index(h.bad ?? [], x) >= 0 || index(h.opt ?? [], x) >= 0)) };
+};
+
 // 补过 n 次后，离上次至少隔多久再补
 function gapOf(n) { return n <= 0 ? 0 : GAPS[min(n, length(GAPS)) - 1]; }
 

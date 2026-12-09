@@ -126,7 +126,14 @@ printf '%s]\n' "$NJSON" > "$ETC/nets.json"
 # 7 家长 WiFi
 if [ ! -f "$ETC/admin-wifi" ]; then
 	ASSID="DOTI-$CODE-ADMIN"   # 一开始就用带编号的名字、不加密，首次设置只加密码不改名
-	for d in $OPEN; do uci set wireless.$d.ssid="$ASSID"; log "家长 WiFi $ASSID（原 WiFi 没密码，改名）"; done
+	# 接管的（原来没密码的）先记下原来的名字，卸载时改回去（doti restore）
+	ORIG=""
+	for d in $OPEN; do
+		o=$(uci -q get wireless.$d.ssid | sed 's/\\/\\\\/g; s/"/\\"/g')
+		ORIG="$ORIG${ORIG:+,}\"$d\":\"$o\""
+		uci set wireless.$d.ssid="$ASSID"; log "家长 WiFi $ASSID（原 WiFi 没密码，改名）"
+	done
+	[ -n "$ORIG" ] && printf '{%s}\n' "$ORIG" > "$ETC/orig-wifi.json"
 	for radio in $(radios); do
 		[ "$(uci -q get wireless.$radio.disabled)" = "1" ] && continue
 		is6g $radio && continue

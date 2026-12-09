@@ -5,9 +5,12 @@
 #   usign 在线升级验签组件 usign（升级程序靠它确认升级信息是官方发的）
 #   udp   电脑版微信的 UDP 通道组件：交给 socket-fix
 # 先看连不连得上软件源（国内镜像、官方源都连不上就不装，结果记 net=0，管控程序不算一次）；
-# 装包先用本地已有的索引，再经国内镜像（只用临时配置，不改系统的软件源），最后用系统的源。
+# 装包先用本地已有的索引，再经国内镜像（几个同时测速，最快的先用），最后用系统的源；都用临时配置，不改系统的软件源。
+# 只取要用的源（base、packages），包不在里面再取这个源的全部；一轮里每个源只取一次索引，几项接着用。
 # 结果写 --out 指定的文件：{"at":时间,"net":1,"r":{"mqtt":{"ok":true},"web":{"ok":false,"er":"最后一行出错信息"}}}
-# 用法：dep-fix --out <结果文件> <项>…
+# --note 安装记录：一键安装刚装完时由安装脚本带上（管控程序的定时补装也带）；门铃、验签、UDP 通道组件都有了，就在安装记录里补上 t2（从开始安装到都补齐的秒数）
+# 这一轮在补哪几项写在锁文件旁边（.items），后台状态页、自检据此显示「后台补装中」
+# 用法：dep-fix --out <结果文件> [--note <安装记录>] <项>…
 R=${DOTI_SYSROOT:-}
 LOCK=${DOTI_DEPFIX_LOCK:-/tmp/doti-dep-fix.pid}
 OPKG=${DOTI_OPKG:-opkg}
@@ -18,7 +21,7 @@ INITD=${DOTI_INITD:-/etc/init.d}
 SOCKFIX=${DOTI_SOCKET_FIX:-/usr/libexec/doti/socket-fix}
 W=${DOTI_DEPFIX_TMP:-/tmp/doti-dep-fix}
 OPKG_ETC=${DOTI_OPKG_ETC:-/etc/opkg}; OPKG_CONF=${DOTI_OPKG_CONF:-/etc/opkg.conf}; APK_REPOS=${DOTI_APK_REPOS:-/etc/apk/repositories.d}
-MIRRORS=${DOTI_MIRRORS_CN:-https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.aliyun.com/openwrt}
+MIRRORS=${DOTI_MIRRORS_CN:-https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.aliyun.com/openwrt https://mirrors.ustc.edu.cn/openwrt https://mirror.nju.edu.cn/openwrt}
 OFFICIAL=${DOTI_OFFICIAL:-https://downloads.openwrt.org}
 log() { logger -t doti "$*" 2>/dev/null; [ -n "${DOTI_LOGFILE:-}" ] && echo "$*" >> "$DOTI_LOGFILE"; return 0; }
 lim() { s=$1; shift; "$@" & p=$!; ( sleep "$s"; kill "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; wait "$p"; r=$?; kill "$w" 2>/dev/null; return $r; }
@@ -35,12 +38,15 @@ pm() {
 # 出错信息的最后一行：去掉引号和反斜杠（放进 JSON；引号里的内容上报时会被当成名字遮掉）
 lastline() { printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -1 | tr -d '"\\\001-\037'"'" | head -c 100; }
 
-OUT=""
+OUT=""; NOTE=""
 [ "${1:-}" = --out ] && { OUT=$2; shift 2; }
-[ -n "$OUT" ] && [ $# -gt 0 ] || { echo "用法：dep-fix --out <结果文件> <项>…" >&2; exit 2; }
+[ "${1:-}" = --note ] && { NOTE=$2; shift 2; }
+[ -n "$OUT" ] && [ $# -gt 0 ] || { echo "用法：dep-fix --out <结果文件> [--note <安装记录>] <项>…" >&2; exit 2; }
 if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then exit 0; fi
 echo $$ > "$LOCK"
-trap 'rm -f "$LOCK"; rm -rf "$W"' EXIT
+ITEMS="${LOCK%.pid}.items"
+echo "$*" > "$ITEMS"
+trap 'rm -f "$LOCK" "$ITEMS"; rm -rf "$W"' EXIT
 
 # 一键安装脚本还在跑（它的临时目录在）：等它装完，最多等 10 分钟
 i=0; while [ -d "${DOTI_INSTALL_TMP:-/tmp/doti-install}" ] && [ $i -lt 40 ]; do sleep "${DOTI_DEPFIX_RETRY:-15}"; i=$((i + 1)); done
@@ -62,33 +68,89 @@ online() {
 	return 1
 }
 
-# 装一个包：本地索引 → 国内镜像 → 系统的源；装上返回 0，出错信息在 $out
-inst() {
-	if command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; then
-		pm "$APK" add --no-network "$1" && return 0
-		for m in $MIRRORS; do
-			rm -rf "$W"; mkdir -p "$W"
-			cat "$APK_REPOS"/*.list 2>/dev/null | sed "s#https*://downloads.openwrt.org#$m#" > "$W/repos"
-			[ -s "$W/repos" ] || continue
-			lim 300 "$APK" update --repositories-file "$W/repos" >/dev/null 2>&1
-			pm "$APK" add --repositories-file "$W/repos" "$1" && return 0
-		done
-		lim 300 "$APK" update >/dev/null 2>&1
-		pm "$APK" add "$1"
+# 只留要的软件源（flt 要的源，空格分开，all = 全部；从标准输入读配置），和一键安装脚本 install.sh 里的一样：
+# opkg 配置的 src 行按地址最后一段（base、packages）或名字后缀认，apk 每行一个地址（去掉末尾的 packages.adb 再看）；
+# 目标平台的源（地址带 /targets/）不要；其他行照抄
+flt() {
+	awk -v w=" $1 " '
+	function keep(name, url,  k) {
+		if (w == " all ") return 1
+		if (url ~ /\/targets\//) return 0
+		sub(/\/packages\.adb$/, "", url); sub(/\/+$/, "", url)
+		k = url; sub(/.*\//, "", k); if (index(w, " " k " ")) return 1
+		k = name; sub(/.*_/, "", k); return name != "" && index(w, " " k " ") > 0
+	}
+	/^[ \t]*src/ { if (keep($2, $3)) print; next }
+	/^[ \t]*[a-z]+:\/\// { if (keep("", $1)) print; next }
+	{ print }'
+}
+isapk() { command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; }
+conf() { if isapk; then cat "$APK_REPOS"/*.list; else cat "$OPKG_ETC"/*.conf; fi 2>/dev/null; }
+# 测速：几个国内镜像同时读官方源 base 索引的头一个字节，最多等 4 秒；ORDER = 按先后回来的镜像；一个都没回来就照原来的顺序
+pick() {
+	ORDER=""
+	if isapk; then b=$(conf | flt base | sed -n 's#^https*://downloads.openwrt.org\(.*\)#\1#p' | head -1)
+	else b=$(conf | flt base | sed -n 's#^[[:space:]]*src[^ ]* [^ ]* https*://downloads.openwrt.org\([^ ]*\).*#\1/Packages.gz#p' | head -1); fi
+	[ -n "$b" ] || { ORDER=$MIRRORS; return; }
+	# 变量名别和下面主循环的 k 撞（sh 的变量都是全局的）
+	mkdir -p "$W"; : > "$W/pick"; : > "$W/pickd"; pk=0
+	for m in $MIRRORS; do
+		pk=$((pk + 1))
+		( c=$("$FETCH" -q -T 3 -O - "$m$b" 2>/dev/null | dd bs=1 count=1 2>/dev/null | wc -c | tr -d ' ')
+		  [ "${c:-0}" -gt 0 ] && echo "$m" >> "$W/pick"; echo "$m" >> "$W/pickd" ) </dev/null >/dev/null 2>&1 &
+	done
+	i=0
+	while [ ! -s "$W/pick" ] && [ "$(wc -l < "$W/pickd" | tr -d ' ')" -lt $pk ] && [ $i -lt 4 ]; do sleep 1; i=$((i + 1)); done
+	ORDER=$(tr '\n' ' ' < "$W/pick")
+	[ -n "$ORDER" ] || ORDER=$MIRRORS
+}
+# 这一轮要试的源：官方源是系统的源时先镜像（测速排好）、再系统的源；系统的源是别的（ImmortalWrt 等）只用它
+SRCS=""
+srcs() { [ -n "$SRCS" ] && return; if conf | grep -q 'downloads.openwrt.org'; then pick; SRCS="$ORDER sys"; else SRCS=sys; fi; }
+# 准备一个源（prep 目录名 源 要的源）：临时配置、取索引，一轮只取一次。个别源（如 telephony）镜像上没有时 update 报错，
+# 其余索引照样能用：不看 update 的结果
+prep() {
+	d="$W/$1"; [ -d "$d" ] && return 0
+	mkdir -p "$d/lists"; m=$2; [ "$m" = sys ] && m=""
+	if isapk; then
+		conf | { if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#"; else cat; fi; } | flt "$3" > "$d/repos"
+		[ "$3" != all ] && ! grep -q '://' "$d/repos" && conf | { if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#"; else cat; fi; } > "$d/repos"
+		[ -s "$d/repos" ] || return 1
+		[ "$(wc -l < "$d/repos")" -lt "$(conf | wc -l)" ] || touch "$d/full"
+		lim 300 "$APK" update --repositories-file "$d/repos" >/dev/null 2>&1
 	else
-		pm "$OPKG" install "$1" && return 0
-		for m in $MIRRORS; do
-			rm -rf "$W"; mkdir -p "$W/feeds" "$W/lists"
-			for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && sed "s#https*://downloads.openwrt.org#$m#" "$f" > "$W/feeds/${f##*/}"; done
-			sed "s#^lists_dir .*#lists_dir ext $W/lists#" "$OPKG_CONF" > "$W/opkg.conf" 2>/dev/null
-			grep -q '^lists_dir' "$W/opkg.conf" || echo "lists_dir ext $W/lists" >> "$W/opkg.conf"
-			# 个别源（如 telephony）镜像上没有时 update 报错，其余索引照样能用：不看 update 的结果，直接装
-			pm lim 180 env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf" update
-			pm env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf" install "$1" && return 0
+		mkdir -p "$d/feeds"
+		for f in "$OPKG_ETC"/*.conf; do
+			[ -f "$f" ] || continue
+			if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#" "$f"; else cat "$f"; fi | flt "$3" > "$d/feeds/${f##*/}"
 		done
-		pm lim 180 "$OPKG" update
-		pm "$OPKG" install "$1"
+		if [ "$3" != all ] && ! cat "$d/feeds"/*.conf 2>/dev/null | grep -q '^[[:space:]]*src'; then
+			for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && { if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#" "$f"; else cat "$f"; fi > "$d/feeds/${f##*/}"; }; done
+		fi
+		[ "$(cat "$d/feeds"/*.conf 2>/dev/null | wc -l)" -lt "$(conf | wc -l)" ] || touch "$d/full"
+		sed "s#^lists_dir .*#lists_dir ext $d/lists#" "$OPKG_CONF" > "$d/opkg.conf" 2>/dev/null
+		grep -q '^lists_dir' "$d/opkg.conf" || echo "lists_dir ext $d/lists" >> "$d/opkg.conf"
+		pm lim 180 env OPKG_CONF_DIR="$d/feeds" "$OPKG" -f "$d/opkg.conf" update
 	fi
+	return 0
+}
+pmi() {   # pmi 目录名 包
+	if isapk; then pm "$APK" add --repositories-file "$W/$1/repos" "$2"
+	else pm env OPKG_CONF_DIR="$W/$1/feeds" "$OPKG" -f "$W/$1/opkg.conf" install "$2"; fi
+}
+# 装一个包：本地索引 → 各个源（常用的源 base、packages，包不在里面再取这个源的全部）；装上返回 0，出错信息在 $out
+inst() {
+	if isapk; then pm "$APK" add --no-network "$1" && return 0
+	else pm "$OPKG" install "$1" && return 0; fi
+	srcs; j=0
+	for sv in $SRCS; do
+		j=$((j + 1))
+		prep "s$j" "$sv" "base packages" || continue
+		pmi "s$j" "$1" && return 0
+		[ -f "$W/s$j/full" ] && continue   # 已经是全部的源了
+		prep "a$j" "$sv" all && pmi "a$j" "$1" && return 0
+	done
+	return 1
 }
 
 # 网页服务：一点守护的两个实例（小程序 8899、后台 8900）配置丢了就补上，再启用、重启
@@ -146,6 +208,17 @@ for k in "$@"; do
 		add "$k" "{\"ok\":false,\"er\":\"$er\"}"
 	fi
 done
+# 可选组件都齐了：安装记录里补上 t2（只补一次；只认装好了的记录）
+if [ -n "$NOTE" ] && [ -f "$NOTE" ] && has mqtt && has usign && has udp && grep -q '"st":"ok"' "$NOTE" && ! grep -q '"t2"' "$NOTE"; then
+	a=$(sed -n 's/.*"at":\([0-9]*\).*/\1/p' "$NOTE"); d=$(sed -n 's/.*"dur":\([0-9]*\).*/\1/p' "$NOTE"); u=$(sed -n 's/.*"up":\([0-9]*\).*/\1/p' "$NOTE")
+	if [ -n "$a" ] && [ -n "$d" ]; then
+		# 装好时记了开机秒数、还是同一次开机：按开机秒数算（刚刷完机还没对时，时钟会跳）；否则按时钟
+		n=$(cut -d. -f1 "${DOTI_UPTIME:-/proc/uptime}" 2>/dev/null)
+		if [ -n "$u" ] && [ -n "$n" ] && [ "$n" -ge "$u" ]; then t2=$(( n - u + d )); else t2=$(( $(now) - a + d )); fi
+		[ $t2 -lt 0 ] && t2=0
+		sed "s/}[[:space:]]*\$/,\"t2\":$t2}/" "$NOTE" > "$NOTE.tmp" && mv "$NOTE.tmp" "$NOTE"
+	fi
+fi
 mkdir -p "$(dirname "$OUT")"
 printf '{"at":%s,"net":%s,"r":{%s}}\n' "$(now)" "$net" "$res" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
 exit 0

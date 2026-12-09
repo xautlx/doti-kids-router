@@ -39,7 +39,7 @@ jobs:
           cp "dist/doti-kids-router_$v-1_all.ipk" dist/doti-kids-router_all.ipk
           cp "dist/doti-kids-router-$v-r1.apk" dist/doti-kids-router_all.apk
           (cd dist && sha256sum doti-kids-router* > SHA256SUMS && cat SHA256SUMS)
-          # 这个版本的更新内容（CHANGELOG.md 里「## [版本]」到下一个「## 」之间，新功能 / 改进 / 问题修复）放进 Release 说明；没写就不放
+          # 这个版本的更新内容（CHANGELOG.md 里「## [版本]」到下一个「## 」之间，新功能 / 改进 / 问题修复 / 测试覆盖）放进 Release 说明；没写就不放
           awk -v h="## [$v]" 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > changes.md
           [ -s changes.md ] && { echo "### 本次更新"; sed 's/^### /#### /' changes.md; echo; echo "完整更新日志：[CHANGELOG.md](https://github.com/xautlx/doti-kids-router/blob/main/CHANGELOG.md)"; } > changes2.md || : > changes2.md
           sed -e "s/{VER}/$v/g" -e "s/{UVER}/$uv/g" .github/release-notes.md | awk '/^\{CHANGES\}$/ { while ((getline l < "changes2.md") > 0) print l; next } { print }' > release-notes.md

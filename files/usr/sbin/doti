@@ -21,10 +21,11 @@ import { backoff, post as cloudPost, url as cloudUrl } from 'doti.cloud';
 import { hexRand, lanAddr, logger, sh } from 'doti.sys';
 import { make as accountMake } from 'doti.account';
 import { collect as envCollect } from 'doti.env';
-import { check as hcCheck, fixDone, fixMark, fixPlan } from 'doti.health';
+import { check as hcCheck, fixDone, fixing, fixMark, fixPlan } from 'doti.health';
+import { plan as restorePlan } from 'doti.restore';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
 
-const VERSION = '2.3.6';
+const VERSION = '2.3.7';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -909,8 +910,11 @@ function hcSafe(id, c) {
 			kw++;
 			if (length(filter(fs2, f => up[f.sec]))) ku++;
 		}
-		const h = hcCheck({ stat: p => !!fs.stat(cfg.sys + p), sh, ubus: cfg.ubus, nft: cfg.nft, wdrv: envCache?.wdrv ?? '',
+		let h = hcCheck({ stat: p => !!fs.stat(cfg.sys + p), sh, ubus: cfg.ubus, nft: cfg.nft, wdrv: envCache?.wdrv ?? '',
 			adminWant: length(pa), adminUp: length(filter(pa, f => up[f.sec])), kidsWant: kw, kidsUp: ku, updVer: updaterVersion() });
+		// 后台正在补装（一键安装刚装完、或上一轮自检排的）：补装中的项不算缺
+		const lp = trim(fs.readfile(cfg.depLock) ?? '');
+		if (lp != '' && exists('/proc/' + lp)) h = fixing(h, fs.readfile(replace(cfg.depLock, /\.pid$/, '') + '.items'));
 		try { writeJson(tmp('health.json'), { ...h, at: now(), wdrv: envCache?.wdrv ?? '' }); } catch (e) {}
 		return h;
 	} catch (e) {
@@ -940,7 +944,7 @@ function depFixStep(h) {
 		if (!length(p.run)) { if (p.changed) writeJson(etc('depfix.json'), p.st); return; }
 		writeJson(etc('depfix.json'), fixMark(p.st, VERSION, p.run, now()));
 		log('自检发现缺 ' + join('、', p.run) + '，后台补装');
-		system(sprintf('%s --out %s %s >/dev/null 2>&1 </dev/null &', shq(cfg.depFix), shq(tmp('depfix-done.json')), join(' ', p.run)));
+		system(sprintf('%s --out %s --note %s %s >/dev/null 2>&1 </dev/null &', shq(cfg.depFix), shq(tmp('depfix-done.json')), shq(etc('install.json')), join(' ', p.run)));
 	} catch (e) { log('补装没排上：' + e); }
 }
 function reportFit(r) {
@@ -1203,6 +1207,146 @@ function luciNote(x) {
 	o.last = t; o.step = x.claimLeft > 0 ? 'open' : 'closed';
 	writeJson(tmp('luci.json'), o);
 }
+// ---------- 路由器后台：一键修复、重新安装、卸载 ----------
+// 都在后台独立跑（重启服务、重装、卸载时网页服务会断一下），进度写内存盘 /tmp/doti/<名字>.json，页面每 2 秒读一次（info 带上）。
+// 下载安装脚本的地址固定写在这里，不接受页面传入
+const REINSTALL_URLS = [ 'https://gitee.com/xautlx/doti-kids-router/raw/main/install.sh',
+	'https://gh-proxy.com/https://raw.githubusercontent.com/xautlx/doti-kids-router/main/install.sh' ];
+const BYE_WHY = [ 'try', 'hard', 'conn', 'slow', 'bypass', 'feature', 'perf', 'alt', 'reflash', 'other' ];
+function selfPath() { return getenv('DOTI_SELF') || '/usr/sbin/doti'; }
+function myPid() { const p = fs.readlink('/proc/self'); return p ? +p : 0; }
+function jobOf(k) {
+	const j = readJson(tmp(k + '.json'), null);
+	if (type(j) != 'object') return null;
+	// 还标着在跑、进程却不在了（被杀、断电）：当没跑完
+	if (j.st == 'run' && j.pid && !exists('/proc/' + j.pid)) j.st = 'lost';
+	return j;
+}
+function jobBusy() { for (let k in [ 'repair', 'reinstall', 'uninstall' ]) if (jobOf(k)?.st == 'run') return k; return null; }
+function jobStart(k, args) {
+	ensureDirs();
+	const b = jobBusy();
+	if (b) { print(sprintf('%J\n', { ok: false, error: 'BUSY', job: b })); return 1; }
+	writeJson(tmp(k + '.json'), { st: 'run', at: now(), steps: [] });
+	system(sprintf('( %s %s ) </dev/null >/dev/null 2>&1 &', shq(selfPath()), args));
+	log('路由器后台：开始' + ({ repair: '一键修复', reinstall: '重新安装', uninstall: '卸载' })[k]);
+	print(sprintf('%J\n', { ok: true })); return 0;
+}
+function compHas(k) {
+	const s = cfg.sys;
+	if (k == 'mqtt') return exists(s + '/usr/bin/mosquitto_sub');
+	if (k == 'web') return exists(s + '/usr/sbin/uhttpd');
+	if (k == 'usign') return exists(s + '/usr/bin/usign');
+	return exists(s + '/usr/lib/ucode/socket.so') || (exists(s + '/usr/lib/lua/nixio.so') && exists(s + '/usr/bin/lua'));
+}
+const COMP_NAME = { mqtt: '门铃组件', web: '网页服务', usign: '验签组件', udp: '电脑版微信通道组件' };
+function sleepS(n) { if (!getenv('DOTI_NOWAIT')) sleep(n * 1000); }
+
+// 一键修复：补装缺的组件 → 重启一点守护 → 升级程序（没装上就补装，装着就重启）→ 马上检查升级 → 再自检一次。每一步记下结果
+function repairRun() {
+	ensureDirs();
+	const j = { st: 'run', at: now(), pid: myPid(), steps: [] };
+	const step = (k, ok, msg) => { push(j.steps, { k, ok, msg }); writeJson(tmp('repair.json'), j); };
+	writeJson(tmp('repair.json'), j);
+	// 1 组件：后台补装正在跑就等它（最多 10 分钟）；网页服务装着时 dep-fix 会补上配置、重启它（页面会断一下）
+	for (let i = 0; i < 120; i++) { const p = trim(fs.readfile(cfg.depLock) ?? ''); if (p == '' || !exists('/proc/' + p)) break; sleepS(5); }
+	const miss = filter([ 'mqtt', 'web', 'usign', 'udp' ], k => !compHas(k));
+	const out = tmp('repair-dep.json');
+	fs.unlink(out);
+	system(sprintf('%s --out %s --note %s mqtt web usign udp >/dev/null 2>&1 </dev/null', shq(cfg.depFix), shq(out), shq(etc('install.json'))));
+	const r = readJson(out, null), bad = filter([ 'mqtt', 'web', 'usign', 'udp' ], k => !compHas(k));
+	if (!length(miss) && !length(bad)) step('comp', true, '组件都在');
+	else if (!length(bad)) step('comp', true, '已补装' + join('、', map(miss, k => COMP_NAME[k])));
+	else step('comp', false, (r?.net === 0 ? '连不上软件源，' : '') + '还缺' + join('、', map(bad, k => COMP_NAME[k])) +
+		(index(bad, 'web') >= 0 ? '（小程序在家管理用不了，建议重新安装）' : '（不影响主要功能）'));
+	// 2 重启一点守护
+	system('/etc/init.d/doti restart >/dev/null 2>&1');
+	step('restart', true, '已重启一点守护');
+	// 3 升级程序
+	if (updaterVersion() == '') system(sprintf('sh %s 1 >/dev/null 2>&1 </dev/null', shq(cfg.updFix)));
+	if (updaterVersion() == '') step('updater', false, '升级程序没装上，建议重新安装');
+	else { system(cfg.updInitd + ' restart >/dev/null 2>&1'); step('updater', true, '升级程序 ' + updaterVersion() + ' 已重启'); }
+	// 4 马上检查升级：交给升级程序（同小程序的「马上检查升级」，有新版本就装、不等凌晨）
+	if (updaterVersion() != '') { writeText(tmp('upd.now'), '' + now()); step('upgrade', true, '已让升级程序马上检查升级'); }
+	// 5 等服务起来再自检一次
+	sleepS(15);
+	const id = identity();
+	const h = hcSafe(id, loadConf(id));
+	j.hc = h; j.st = 'done'; j.end = now();
+	step('hc', !!h && !length(h.bad ?? []), !h ? '自检没做成' : length(h.bad ?? []) ? '自检还有 ' + length(h.bad) + ' 项问题' : '自检各项正常');
+	log('路由器后台：一键修复做完' + (h && length(h.bad ?? []) ? '，自检还有问题：' + join('、', h.bad) : ''));
+	return 0;
+}
+
+// 重新安装：下载官网的一键安装脚本再装一遍（设置、家长、编号都保留）。日志 /tmp/doti-reinstall.log，退出码写进进度
+function reinstallRun() {
+	ensureDirs();
+	const j = { st: 'run', at: now(), pid: myPid(), steps: [] };
+	writeJson(tmp('reinstall.json'), j);
+	const f = '/tmp/doti-reinstall.sh', lg = getenv('DOTI_REINSTALL_LOG') || '/tmp/doti-reinstall.log';
+	let got = false;
+	for (let u in REINSTALL_URLS) if (system(sprintf('wget -q -T 30 -O %s %s >/dev/null 2>&1', shq(f), shq(u))) == 0 && (fs.stat(f)?.size ?? 0) > 1000) { got = true; break; }
+	if (!got) { j.st = 'done'; j.rc = -1; j.end = now(); writeJson(tmp('reinstall.json'), j); log('路由器后台：重新安装没下载到安装脚本'); return 1; }
+	const rc = system(sprintf('cd /tmp && sh %s > %s 2>&1 </dev/null', shq(f), shq(lg)));
+	fs.unlink(f);
+	// 安装时主程序会被换掉、服务重启：进度文件在内存盘，照写
+	j.st = 'done'; j.rc = rc; j.end = now();
+	writeJson(tmp('reinstall.json'), j);
+	return 0;
+}
+// 重新安装的日志：只要安装脚本自己的提示（[一点守护] 开头），最多 40 行
+function reinstallLog() {
+	const t = fs.readfile(getenv('DOTI_REINSTALL_LOG') || '/tmp/doti-reinstall.log') ?? '';
+	const ls = filter(split(t, '\n'), l => index(l, '[一点守护]') == 0), out = [];
+	for (let i = length(ls) > 40 ? length(ls) - 40 : 0; i < length(ls); i++) push(out, ls[i]);
+	return out;
+}
+
+// 卸载：先记下原因（卸载脚本里的 bye 带上报给云端），再在后台卸掉主程序和升级程序。
+// 卸载脚本（prerm）会撤掉一点守护加的设置（restore）。args：原因代码（逗号分开）、补充的话（最多 200 字）
+function uninstall(why, note) {
+	const w = [];
+	for (let x in split(why ?? '', ',')) if (index(BYE_WHY, x) >= 0 && index(w, x) < 0) push(w, x);
+	note = cleanText(note ?? '', 200);
+	writeJson(etc('bye.json'), { why: w, note, at: now() });
+	const pm = cfg.pm || (exists('/bin/opkg') ? 'opkg' : 'apk');
+	const cmd = pm == 'opkg' ? 'opkg remove doti-kids-router doti-kids-router-updater' : 'apk del doti-kids-router doti-kids-router-updater';
+	return jobStart('uninstall', sprintf("uninstall-run %s", shq(cmd)));
+}
+function uninstallRun(cmd) {
+	writeJson(tmp('uninstall.json'), { st: 'run', at: now(), pid: myPid() });
+	sleepS(1);
+	system(sprintf('%s > /tmp/doti-uninstall.log 2>&1 </dev/null', getenv('DOTI_UNINSTALL_CMD') || cmd));
+	return 0;
+}
+
+// 卸载时还原（包的卸载脚本在不是升级时调）：撤掉一点守护加的网络、WiFi、防火墙、网页服务设置；
+// 接管的家长 WiFi 改回原名、去掉密码；root 密码还是我们设的就清空（预装的改回出厂默认密码）。之后在后台重载网络和 WiFi
+function restore() {
+	const show = {};
+	for (let c in [ 'wireless', 'network', 'dhcp', 'firewall', 'uhttpd' ]) show[c] = sh(cfg.uci + ' -q show ' + c + ' 2>/dev/null');
+	const p = restorePlan(show, readJson(etc('orig-wifi.json'), null));
+	for (let c in p.cmds) system(cfg.uci + ' -q ' + c + ' >/dev/null 2>&1');
+	for (let c in p.confs) system(cfg.uci + ' commit ' + c + ' >/dev/null 2>&1');
+	for (let x in p.wifi) log(x.ssid != '' ? '卸载：家长 WiFi 改回原名「' + x.ssid + '」、去掉密码' : '卸载：家长 WiFi 去掉密码（没记原名，名字没改）');
+	const root = rootRelease(sha256, preinstallPw());
+	if (root) log('卸载：root 密码是一点守护设的，已' + (preinstallPw() ? '改回出厂默认密码' : '清空'));
+	// 下次再装时重新建家长 WiFi、重新记原名
+	fs.unlink(etc('admin-wifi')); fs.unlink(etc('orig-wifi.json'));
+	if (!getenv('DOTI_NORELOAD'))
+		system('( sleep 2; /etc/init.d/network reload; wifi reload; /etc/init.d/firewall reload; /etc/init.d/dnsmasq reload; /etc/init.d/uhttpd restart ) </dev/null >/dev/null 2>&1 &');
+	print(sprintf('%J\n', { wifi: p.wifi, root, n: length(p.cmds) }));
+	return 0;
+}
+// 卸载弹窗要说的：哪个家长 WiFi 会改回什么名字、root 密码会怎样
+function byeInfo() {
+	const show = {};
+	for (let c in [ 'wireless' ]) show[c] = sh(cfg.uci + ' -q show ' + c + ' 2>/dev/null');
+	const p = restorePlan(show, readJson(etc('orig-wifi.json'), null)), w = wifiLoad(wifiBins());
+	const k = rootKind(sha256);
+	return { wifi: map(p.wifi, x => ({ now: w[x.sec]?.ssid ?? '', to: x.ssid })), root: preinstallPw() ? 'preinstall' : k, why: BYE_WHY };
+}
+
 // 基本状态（路由器管理页 LuCI 只读显示用）：不含设备 ID、密钥、密码（rootTemp 是公开的临时默认密码）
 function info() {
 	const id = readJson(etc('identity.json'), null) ?? {}, st = fs.stat(tmp('status.json'));
@@ -1211,7 +1355,8 @@ function info() {
 		code: id.code ?? '', registered: !!id.registered, parents: length(readJson(etc('parents.json'), null)?.parents ?? []), kidNets: length(nets()),
 		parentWifi: adminSsid(id.code), claimLeft: bound() ? 0 : claimLeft(mono()), lastCheckin: ck?.at ?? 0, rootTemp: rootTempNote(),
 		...(up ? { lastUpgrade: { from: up.prev, to: up.to, result: up.result, reason: up.reason ?? '', at: up.at } } : {}),
-		health: readJson(tmp('health.json'), null), install: readJson(etc('install.json'), null) };
+		health: readJson(tmp('health.json'), null), install: readJson(etc('install.json'), null),
+		jobs: { repair: jobOf('repair'), reinstall: jobOf('reinstall'), uninstall: jobOf('uninstall') }, reinstallLog: reinstallLog() };
 }
 
 // ---------- 命令 ----------
@@ -1339,7 +1484,11 @@ function bye() {
 	const id = readJson(etc('identity.json'), null);
 	if (!id?.registered || !id?.key || !id?.id) return 0;
 	if (exists((getenv('DOTI_UPD_TMP') || '/tmp') + '/doti-updater.lock')) return 0;
-	const r = cloudPost(hmacSha256, id, 'uninstall', now(), {}, '/tmp');
+	// 在路由器后台点「卸载」时选的原因（uninstall 写的）：一起报上去，用过就删
+	const b = readJson(etc('bye.json'), null);
+	fs.unlink(etc('bye.json'));
+	const body = type(b) == 'object' && now() - (b.at ?? 0) < 3600 ? { why: b.why ?? [], note: b.note ?? '' } : {};
+	const r = cloudPost(hmacSha256, id, 'uninstall', now(), body, '/tmp');
 	log(r?.ok ? '卸载：已告诉云端' : '卸载：没连上云端，照样卸载');
 	return 0;
 }
@@ -1355,4 +1504,12 @@ else if (cmd == 'bell') exit(bell());
 else if (cmd == 'unbind') exit(unbind(ARGV[1] == '--remote'));
 else if (cmd == 'bye') exit(bye());
 else if (cmd == 'reopen') exit(reopen());
-else { warn('用法：doti run | init | id | info | status | stop | bell | unbind | bye | reopen\n'); exit(2); }
+else if (cmd == 'repair') exit(jobStart('repair', 'repair-run'));
+else if (cmd == 'repair-run') exit(repairRun());
+else if (cmd == 'reinstall') exit(jobStart('reinstall', 'reinstall-run'));
+else if (cmd == 'reinstall-run') exit(reinstallRun());
+else if (cmd == 'uninstall') exit(uninstall(ARGV[1], ARGV[2]));
+else if (cmd == 'uninstall-run') exit(uninstallRun(ARGV[1]));
+else if (cmd == 'restore') exit(restore());
+else if (cmd == 'byeinfo') { print(sprintf('%J\n', byeInfo())); exit(0); }
+else { warn('用法：doti run | init | id | info | status | stop | bell | unbind | bye | reopen | repair | reinstall | uninstall [原因,…] [补充] | restore | byeinfo\n'); exit(2); }

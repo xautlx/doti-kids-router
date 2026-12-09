@@ -1,12 +1,15 @@
 {
 	"luci-app-doti": {
-		"description": "一点守护：状态；没人绑定时重新开放家长 WiFi",
+		"description": "一点守护：状态；没人绑定时重新开放家长 WiFi；一键修复、重新安装、卸载",
 		"read": {
 			"cgi-io": [
 				"exec"
 			],
 			"file": {
 				"/usr/sbin/doti info": [
+					"exec"
+				],
+				"/usr/sbin/doti byeinfo": [
 					"exec"
 				]
 			}
@@ -17,6 +20,15 @@
 			],
 			"file": {
 				"/usr/sbin/doti reopen": [
+					"exec"
+				],
+				"/usr/sbin/doti repair": [
+					"exec"
+				],
+				"/usr/sbin/doti reinstall": [
+					"exec"
+				],
+				"/usr/sbin/doti uninstall *": [
 					"exec"
 				]
 			}
