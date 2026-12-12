@@ -86,7 +86,12 @@ fi
 /etc/init.d/doti stop 2>/dev/null
 /etc/init.d/doti disable 2>/dev/null
 for t in doti doti_limit doti_dns; do nft delete table inet $t 2>/dev/null; done
-[ "$1" != upgrade ] && [ -x /usr/sbin/doti ] && /usr/sbin/doti restore >/dev/null 2>&1
+if [ "$1" != upgrade ] && [ -x /usr/sbin/doti ]; then
+	if ! /usr/sbin/doti restore; then
+		echo '网口或网络配置还原失败，保留安装文件以便重试；管控规则已清除。' >&2
+		exit 1
+	fi
+fi
 exit 0
 """
 

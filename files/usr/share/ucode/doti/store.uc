@@ -28,18 +28,22 @@ export function ensureDirs() {
 };
 
 // 读-改-写都在锁里
-export function withLock(fn, now) {
+export function withLock(fn, now, staleSec) {
 	const dir = tmp('lock');
+	const lease = dir + '/lease', hold = min(60, max(10, staleSec ?? 10));
 	let got = false;
 	for (let i = 0; i < 60; i++) {
-		if (fs.mkdir(dir)) { got = true; break; }
+		if (fs.mkdir(dir)) { fs.writefile(lease, '' + hold); got = true; break; }
 		const st = fs.stat(dir);
-		if (st && (now ?? time()) - st.mtime > 10) { fs.rmdir(dir); continue; }
+		// 期限属于持锁方，普通请求也必须尊重迁移请求的较长期限。
+		const ttl = min(60, max(10, +(fs.readfile(lease) ?? 10)));
+		if (st && (now ?? time()) - st.mtime > ttl) { fs.unlink(lease); fs.rmdir(dir); continue; }
 		sleep(50);
 	}
 	if (!got) return [null, 'BUSY'];
 	let r = null, err = null;
 	try { r = fn(); } catch (e) { err = e; }
+	fs.unlink(lease);
 	fs.rmdir(dir);
 	if (err) die(err);
 	return [r, null];

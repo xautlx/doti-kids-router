@@ -71,9 +71,7 @@ Too loose and they get hooked; too strict and it hurts the relationship. Doti ta
 
 ## How it works for families
 
-1. **Go online any time**: the network is always on, and the clock starts whenever the kids start; idle devices don't count.
-2. **Slows down automatically**: after one round (say 30 minutes) the speed drops — never disconnects, so messages and lookups still work, while video and games become hard to use.
-3. **Speed comes back by itself**: after the slow stretch (say 60 minutes) full speed returns, and the next round starts the next time they go online.
+![How it works for families: no fixed time slots · slows down on time · open it up remotely · full speed comes back](assets/how-en.png)
 
 Also:
 

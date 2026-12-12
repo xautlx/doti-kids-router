@@ -43,20 +43,28 @@ export function make(d) {
 		return r[1] ? { err: 'INTERNAL' } : r[0];
 	}
 
-	function wifiToggle(key, on) {
-		const keys = netKeys();
-		if (index(keys, key) < 0 || type(on) != 'bool') return 'BAD_REQUEST';
-		const b = W.bins(), o = W.load(b), ifs = W.ifacesOf(o, W.kidNet(key));
-		if (!length(ifs)) return 'NO_WIFI';
-		if (!on) {
-			// 读不到实际状态（ubus 不可用）时不拦
-			const st = W.state(b, keys);
-			if (st && !length(filter(keys, k => k != key && st[k]))) return 'KEEP_ONE';
-		}
-		W.apply(b, W.cmdsDisabled(ifs, on));
-		return null;
+	// netoff.json 显式保存网络意图（true 关闭、false 开启）；缺键才兼容旧无线配置，写后通知常驻程序重读
+	function netOff(key, off) {
+		const r = withLock(() => {
+			const cur = readJson(etc('netoff.json'), null) ?? {};
+			cur[key] = off;
+			return writeJson(etc('netoff.json'), cur) ? null : 'INTERNAL';
+		}, d.now ? d.now() : time());
+		if (r[1]) return 'INTERNAL';
+		if (!r[0] && d.bumpGen) d.bumpGen();
+		return r[0];
 	}
 
+	// 家长意图独立保存；无线只是接入渠道，不以热点运行状态代替网络开关。
+	function wifiToggle(key, on) {
+		if (index(netKeys(), key) < 0 || type(on) != 'bool') return 'BAD_REQUEST';
+		const e = netOff(key, !on);
+		if (e) return e;
+		const b = W.bins(), ifs = W.ifacesOf(W.load(b), W.kidNet(key));
+		const cmds = W.cmdsDisabled(ifs, on);
+		if (length(cmds) && !W.apply(b, cmds)) return 'INTERNAL';
+		return null;
+	}
 	// 各 WiFi 现在的密码：孩子网络按 key，家长 WiFi 是 admin（家长手机的恢复备份用，只走局域网）
 	function wifiKeys(code) {
 		const o = W.load(W.bins()), out = {};

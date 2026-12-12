@@ -90,6 +90,18 @@ export function parseLeases(text) {
 	return out;
 };
 
+// 只接受孩子网桥及其网段的有效 IPv4 邻居；不能借用 WAN/主网同地址记录。
+export function parseNeighbors(text, nets) {
+	const out = {};
+	for (let line in split(text ?? '', '\n')) {
+		const m = match(line, /^([0-9.]+) dev ([a-zA-Z0-9_.:-]+).* lladdr ([0-9a-fA-F:]{17}) (REACHABLE|STALE|DELAY|PROBE|PERMANENT)( |$)/);
+		if (!m || !length(filter(nets, n => n.dev == m[2] && index(m[1], prefixOf(n.ip)) == 0))) continue;
+		if (!match(m[3], /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/) || m[3] == '00:00:00:00:00:00' || (+('0x' + substr(m[3], 0, 2)) & 1)) continue;
+		out[m[1]] = { mac: lc(m[3]), host: '' };
+	}
+	return out;
+};
+
 const d0 = (a, b) => (a != null && b != null && a >= b) ? a - b : 0;
 
 // 算一个间隔内每台设备的特征
@@ -121,7 +133,7 @@ export function features(prev, cur, dt, now, state) {
 	}
 	for (let k in keys(state.seen)) if (!cur.ct[k]) delete state.seen[k];
 	for (let ip, d in dev) {
-		const l = cur.leases[ip];
+		const l = cur.leases[ip] ?? cur.neighbors?.[ip];
 		if (l) { d.mac = l.mac; d.host = l.host; }
 		const w = d.mac ? cur.sta[d.mac] : null, pw = d.mac ? prev.sta[d.mac] : null;
 		if (w) d.wifi = { idle_ms: w.idle_ms, rx_p: pw ? d0(w.rx_p, pw.rx_p) : 0, tx_p: pw ? d0(w.tx_p, pw.tx_p) : 0, signal: w.signal };

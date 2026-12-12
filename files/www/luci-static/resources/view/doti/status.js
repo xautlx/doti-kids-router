@@ -133,6 +133,28 @@ function when(t) {
 	var d = new Date(t * 1000), p = function(n) { return (n < 10 ? '0' : '') + n; };
 	return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
+// 「孩子网络」一栏：各孩子网络绑了哪些网口（只读，绑定 / 解绑都在小程序里做）
+function netPortsSection(d) {
+	var ports = d.ports || [], names = d.netNames || {}, by = {}, i, p, key, keys = [];
+	for (i = 0; i < ports.length; i++) {
+		p = ports[i];
+		if (p.net) {
+			if (!by[p.net]) { by[p.net] = []; keys.push(p.net); }
+			by[p.net].push(p);
+		}
+	}
+	keys.sort();
+	var rows;
+	if (!keys.length) {
+		rows = [ row('网口绑定', '还没有把网口划给孩子网络') ];
+	} else {
+		rows = keys.map(function(k) {
+			var list = by[k].map(function(x) { return x.n + ' 号网口' + (x.link ? '（插着线）' : '（没插线）'); }).join('、');
+			return row(names[k] || k, list);
+		});
+	}
+	return E('div', { 'class': 'cbi-section' }, [ E('h3', {}, '孩子网络'), table(rows) ]);
+}
 function healthSection(h, inst) {
 	if (!h || !Array.isArray(h.bad))
 		return E('div', { 'class': 'cbi-section' }, [ E('h3', {}, '运行自检'), E('p', { 'class': 'dt-muted' }, '一点守护启动 3 分钟后开始自检，之后每 10 分钟一次，请稍后刷新。') ]);
@@ -426,6 +448,7 @@ return view.extend({
 					row('绑定', d.parents ? good(true, '已绑定，' + d.parents + ' 位家人', '') : '还没绑定')
 				])
 			]),
+			netPortsSection(d),
 			healthSection(d.health, d.install),
 			this.maint(d),
 			E('div', { 'class': 'dt-bye' }, E('a', { 'click': ui.createHandlerFn(this, 'byeAsk') }, '卸载一点守护'))

@@ -9,11 +9,13 @@ import { make as opsMake } from 'doti.ops';
 import { etc, mark, readJson, tmp, waitApplied, bumpGen, withLock, writeJson, writeSecret, writeText } from 'doti.store';
 import { follow as rootFollow } from 'doti.rootpw';
 import { devInfo, toApi as usageApi } from 'doti.usage';
-import { inNet, lanAddr, logger } from 'doti.sys';
+import { inNet, lanAddr, logger, sh } from 'doti.sys';
+import { bind as portBind, layout as portLayout, physical, linked, macOf, portNos, portOfMac, unbind as portUnbind } from 'doti.port';
+import { ready as portReady, settle as portSettle, supported as portSupported } from 'doti.portmove';
 import { make as accountMake } from 'doti.account';
 import { cut as errCut, scrub as errScrub } from 'doti.errs';
 import { keyState, snapshotDiff, snapshotOf } from 'doti.remote';
-import { adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
+import { adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, enabledOf, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
 
 const OPS = opsMake({ settings: { defaults, merge: settingsMerge }, store: { etc, readJson, withLock, writeJson },
 	wifi: { apply: wifiApply, bins: wifiBins, cmdsDisabled, cmdsKey, cmdsParent, adminSsid, parentTargets, parentIfaces, validPassword, ifacesOf, kidNet, load: wifiLoad, state: wifiState },
@@ -23,7 +25,7 @@ const netKeys = OPS.netKeys, saveSettings = OPS.saveSettings, settingsOf = OPS.s
 const MAX_BODY = 16384, RESTORE_MAX = 163840, CLOCK_FIX = 120, STALE = 30;
 const PUB = { hello: 'GET', look: 'GET' };
 const ADMIN = { claim: 'POST', backup: 'GET', join: 'POST', status: 'GET', snapshot: 'GET', cmd: 'POST', settings: '*', today: 'POST',
-	wifi: '*', usage: 'GET', speed: 'GET', device: 'POST', parents: '*', unbind: 'POST', member: 'POST', time: 'POST', diag: 'GET' };
+	wifi: '*', ports: 'GET', portbind: 'POST', usage: 'GET', speed: 'GET', device: 'POST', parents: '*', unbind: 'POST', member: 'POST', time: 'POST', diag: 'GET' };
 const SLOW = { claim: true, join: true };
 const MSG = {
 	BAD_REQUEST: '参数不对', UNAUTHORIZED: '身份已过期，请重试', NOT_PARENT: '你还不是这台路由器的家长，请让家长邀请你',
@@ -32,7 +34,8 @@ const MSG = {
 	EXPIRED: '已过期', INVITER_GONE: '邀请已失效，请重新邀请', LAST_PARENT: '你是最后一位家长，退出等于解除绑定',
 	LATE: '开放的时间已经过了', STALE: '在家已经改过这个网络的临时安排',
 	KEEP_ONE: '至少要留一个孩子 WiFi 开着', PASSWORD: 'WiFi 密码要 8–63 位，只能用英文字母、数字和常见符号', NO_WIFI: '没找到这个 WiFi',
-	LIMIT: '操作太频繁，请稍后再试', INTERNAL: '路由器出错了，请稍后再试', NOT_KID: '要连着孩子的 WiFi 才能看'
+	LIMIT: '操作太频繁，请稍后再试', INTERNAL: '路由器出错了，请稍后再试', NOT_KID: '要连着孩子的 WiFi 才能看',
+	CONFIG_BUSY: '路由器有尚未提交的网络配置，请先在后台保存或撤销后重试', PORT_APPLY: '网口配置已保存，但尚未完成，请重试；设备仍未联网时请重新插拔网线并使用自动获取 IP', BAD_PORT: '这个网口现在不能绑定，请刷新后再试', LAST_LAN: '家里原来的网络要留一个网口，这个不能再分出去', SELF_PORT: '你正用着这个网口，换一个吧'
 };
 const HTTP = { BAD_REQUEST: 400, NOT_KID: 403, KEEP_ONE: 400, PASSWORD: 400, NO_WIFI: 400, UNAUTHORIZED: 401, NOT_PARENT: 403, FORBIDDEN_ORIGIN: 403, LIMIT: 429, INTERNAL: 500 };
 
@@ -168,7 +171,7 @@ H.claim = (c) => {
 	if (!validPassword(b.password)) return fail('PASSWORD');
 	const want = rs ? rs.on : b.keys;
 	const on = filter(type(want) == 'array' ? want : [], k => index(keys, k) >= 0);
-	if (!length(on)) return fail('BAD_REQUEST');
+	if (type(want) != 'array' || (rs ? length(want) > 0 && !length(on) : !length(on))) return fail('BAD_REQUEST');
 	const wb = wifiBins(), o = wifiLoad(wb), ifs = parentTargets(o, c.id.code);
 	if (!length(ifs)) return fail('NO_WIFI');
 	const r = withLock(() => {
@@ -191,6 +194,9 @@ H.claim = (c) => {
 				return name ? { ...n, name } : n;
 			}) };
 		}
+		const off = {};
+		for (let k in keys) off[k] = index(on, k) < 0;
+		if (!writeJson(etc('netoff.json'), off)) return [null, 'INTERNAL'];
 		writeJson(etc('settings.json'), s);
 		// 编号换回旧的：重新登记让云端记下新编号（设备 ID 不变）
 		if (code != c.id.code) writeSecret(etc('identity.json'), { ...c.id, code, registered: false });
@@ -200,7 +206,7 @@ H.claim = (c) => {
 	if (r[1]) return fail('INTERNAL');
 	if (r[0][1]) return fail(r[0][1]);
 	const cmds = [];
-	for (let k in on) for (let x in cmdsDisabled(ifacesOf(o, kidNet(k)), true)) push(cmds, x);
+	for (let k in keys) for (let x in cmdsDisabled(ifacesOf(o, kidNet(k)), index(on, k) >= 0)) push(cmds, x);
 	for (let k in keys) for (let f in ifacesOf(o, kidNet(k))) {
 		if (code != c.id.code) push(cmds, 'set wireless.' + f.sec + '.ssid=' + shq(kidSsid(code, k)));
 		if (validPassword(kidPw[k])) push(cmds, 'set wireless.' + f.sec + '.key=' + shq(kidPw[k]));
@@ -213,14 +219,85 @@ H.claim = (c) => {
 	return ok({ ssid: adminSsid(code), code, on, parents: toPublic(r[0][0], c.who) });
 };
 
+// ---------- 网口绑定 ----------
+// 网口清单：主网络桥里的口 + 各孩子网络桥里的口，带序号和现在插没插线（每次现读，不写闪存）
+function portsNow() {
+	const dir = getenv('DOTI_SYSNET') || '/sys/class/net';
+	const supported = p => portSupported(p, { sysnet: dir, physical });
+	const lay = portLayout(sh((getenv('DOTI_UCI') || 'uci') + ' -q show network 2>/dev/null'), readJson(etc('nets.json'), []), supported);
+	// 开启 VLAN 过滤的网桥需要单独迁移方案，不能直接移动原始成员口。
+	if (trim(fs.readfile(dir + '/' + lay.main.name + '/bridge/vlan_filtering') ?? '') == '1') lay.main.bridge = false;
+	return { lay, ports: map(lay.ports, p => ({ n: p.n, name: p.name, net: p.net, link: linked(fs.readfile(dir + '/' + p.name + '/carrier')) })) };
+}
+H.ports = () => { const r = portsNow(); return ok({ ports: r.ports }); };
+
+// 发请求的家长设备接在主网络桥的哪个网口上：ARP 里它的地址对应的 MAC → 网桥 MAC 表里这个 MAC 在几号口 → 网口名。
+// 没有 brctl、地址还没学到（如 WiFi 经别的设备转发）都查不到，回 null（查不到不拦）
+function selfPort(lay) {
+	const ip = env('REMOTE_ADDR'), brctl = getenv('DOTI_BRCTL') || '/usr/sbin/brctl';
+	if (!lay.main.bridge || !ip || !fs.stat(brctl)) return null;
+	const mac = macOf(fs.readfile(getenv('DOTI_ARP') || '/proc/net/arp'), ip);
+	if (!mac) return null;
+	const dir = (getenv('DOTI_SYSNET') || '/sys/class/net') + '/' + lay.main.name + '/brif';
+	return portOfMac(sh(brctl + ' showmacs ' + shq(lay.main.name)), mac, portNos(fs.lsdir(dir) ?? [], n => fs.readfile(dir + '/' + n + '/port_no')));
+}
+
+// 配置保存与运行态分开：保存后失败保留目标归属，重复请求重新应用，不把 UCI 清单当生效凭证。
+H.portbind = (c) => {
+	const b = c.body ?? {};
+	if (type(b) != 'object' || b.confirm !== true || type(b.port) != 'string' ||
+		(b.net != null && (type(b.net) != 'string' || b.net == ''))) return fail('BAD_REQUEST');
+	const net = b.net ?? null;
+	const r = withLock(() => {
+		const uci = getenv('DOTI_UCI') || 'uci';
+		// 不提交/撤销 LuCI 等工具暂存的配置。读失败也不能当成没有改动。
+		const f = fs.popen(uci + ' -q changes network 2>/dev/null', 'r');
+		if (!f) return ['INTERNAL', false];
+		const pending = trim(f.read('all') ?? ''), rc = f.close();
+		if (rc != 0) return ['INTERNAL', false];
+		if (pending != '') return ['CONFIG_BUSY', false];
+		const lay = portsNow().lay;
+		const x = net != null ? portBind(lay, b.port, net) : portUnbind(lay, b.port);
+		if (x[1]) return [x[1], false];
+		const target = { name: b.port, bridge: net != null ? lay.kids[net].name : lay.main.name };
+		const opts = { sysnet: getenv('DOTI_SYSNET') || '/sys/class/net', ubus: getenv('DOTI_UBUS') || 'ubus' };
+		const retry = readJson(tmp('portapply.json'), {}) ?? {};
+		const changed = length(x[0]) > 0, needsApply = changed || !!retry[b.port] || !portReady(target, opts);
+		if (needsApply && net != null && selfPort(lay) == b.port) return ['SELF_PORT', false];
+		if (changed) {
+			// 只撤销本次触碰的 ports 选项，不再 revert 整个 network。
+			const touched = {};
+			let bad = false;
+			for (let a in x[0]) {
+				touched[split(a[1], '=')[0]] = true;
+				if (system([uci, a[0], a[1]]) != 0) { bad = true; break; }
+			}
+			if (bad || system([uci, 'commit', 'network']) != 0) {
+				for (let key in keys(touched)) system([uci, 'revert', key]);
+				return ['INTERNAL', false];
+			}
+		}
+		if (needsApply) {
+			const result = portSettle([target], opts);
+			if (!result.ok) { retry[b.port] = result.stage; writeJson(tmp('portapply.json'), retry); return ['PORT_APPLY', true, result.stage]; }
+			delete retry[b.port]; writeJson(tmp('portapply.json'), retry);
+		}
+		return [null, changed || needsApply];
+	}, c.now, 30);
+	if (r[1]) return fail('INTERNAL');
+	if (r[0][1]) { bumpGen(); mark('report'); }
+	if (r[0][0]) return fail(r[0][0], r[0][2] ? { saved: true, stage: r[0][2] } : null);
+	return ok({ ports: portsNow().ports });
+};
+
 // 备份：家长手机缓存最后管的那台的完整设置和家人（含身份），同一台重刷后绑定时一起带回来（不经云端）
-// 开着的孩子 WiFi 按配置算（不按实际状态）：刚开关过 WiFi 时热点在重启，实际状态是全关，备份就记错了
+// 备份家长启用意图（含纯有线网络），不使用热点运行态；旧版没有显式意图时回退无线配置。
 // wifi：家长 WiFi（admin）和各孩子 WiFi 的密码，恢复时原样写回（只存家长手机本地，不经云端）
 // pwAt：各 WiFi 密码最后改动的时间（路由器时间），手机和云端报的比，就知道自己记的密码是不是旧的
 H.backup = (c) => {
-	const keys = netKeys(), o = wifiLoad(wifiBins()), wifi = OPS.wifiKeys(c.id.code);
+	const keys = netKeys(), o = wifiLoad(wifiBins()), wifi = OPS.wifiKeys(c.id.code), off = readJson(etc('netoff.json'), {});
 	return ok({ hw: trim(fs.readfile(tmp('hw')) ?? ''), code: c.id.code, settings: settingsNow(c.id),
-		on: filter(keys, k => length(filter(ifacesOf(o, kidNet(k)), f => f.disabled != '1')) > 0), wifi, pwAt: OPS.pwStamp(c.id.code, c.now), parents: parentsList().parents });
+		on: filter(keys, k => enabledOf(k, off, ifacesOf(o, kidNet(k)))), wifi, pwAt: OPS.pwStamp(c.id.code, c.now), parents: parentsList().parents });
 };
 
 H.join = (c) => {

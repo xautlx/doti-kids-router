@@ -89,6 +89,12 @@ export function randDigits(n) {
 export function cmdsDisabled(ifs, on) {
 	return map(filter(ifs, f => f.disabled != (on ? '0' : '1')), f => 'set wireless.' + f.sec + '.disabled=' + (on ? '0' : '1'));
 };
+
+// 家长网络开关：显式意图优先；旧版本未记意图时兼容无线配置，无无线默认启用。
+export function enabledOf(key, off, ifs) {
+	if (type(off?.[key]) == 'bool') return !off[key];
+	return !length(ifs ?? []) || length(filter(ifs, f => f.disabled != '1')) > 0;
+};
 export function cmdsKey(ifs, pw) {
 	const out = [];
 	for (let f in ifs) {
@@ -108,8 +114,8 @@ export function state(b, ks) { return actualOn(sh(b.ubus + ' call network.wirele
 // 执行 uci 命令、提交，后台 2 秒后重载 WiFi
 export function apply(b, cmds) {
 	if (!length(cmds)) return false;
-	for (let c in cmds) system(b.uci + ' ' + c);
-	system(b.uci + ' commit wireless');
+	for (let c in cmds) if (system(b.uci + ' ' + c) != 0) return false;
+	if (system(b.uci + ' commit wireless') != 0) return false;
 	system('(sleep 2; ' + b.wifi + ' reload) >/dev/null 2>&1 &');
 	return true;
 };

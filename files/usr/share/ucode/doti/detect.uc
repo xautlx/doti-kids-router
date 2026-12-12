@@ -62,7 +62,7 @@ export function create(saved) {
 
 export function save(S, now) {
 	const out = { ver: 1, devs: {} };
-	for (let mac, b in S.base) if (now - b.seen < P.keep_days * 86400) out.devs[mac] = b;
+	for (let mac, b in S.base) if (index(mac, 'ip:') != 0 && index(mac, '@') < 0 && now - b.seen < P.keep_days * 86400) out.devs[mac] = b;
 	return out;
 };
 
@@ -85,16 +85,53 @@ function udpPps(f, dt) {
 export function step(S, devs, dt, now, ctx) {
 	dt = max(1, dt) + 0.0;   // ucode 里整数相除会取整，按浮点数算
 	const groups = {}, out = {};
-	const seen = {};
+	const seen = {}, homes = {}, traffic = {};
+	for (let ip, f in devs) if (f.mac && f.net) {
+		traffic[f.mac] ??= {};
+		traffic[f.mac][f.net] = (traffic[f.mac][f.net] ?? 0) + (f.up_b ?? 0) + (f.dn_b ?? 0);
+	}
+	for (let mac, ns in traffic) {
+		let home = S.devs[mac]?.net;
+		for (let net, bytes in ns) if (!home || bytes > (ns[home] ?? -1)) home = net;
+		homes[mac] = home;
+		const old = S.devs[mac];
+		if (old && old.net != home) {
+			if (ns[old.net] > 0) S.devs[mac + '@' + old.net] ??= old;
+			delete S.devs[mac];
+		}
+		const alias = mac + '@' + home;
+		if (S.devs[alias]) { S.devs[mac] ??= S.devs[alias]; delete S.devs[alias]; delete S.base[alias]; }
+	}
 	for (let ip, f in devs) {
-		if (!f.mac) continue;
-		seen[f.mac] = f;
+		if (!f.net) continue;
+		const tmp = 'ip:' + f.net + ':' + ip;
+		let id = f.mac || tmp;
+		if (f.mac && homes[f.mac] != f.net) {
+			if (!traffic[f.mac][f.net]) { delete f.id; delete S.devs[f.mac + '@' + f.net]; continue; }
+			id += '@' + f.net;
+		}
+		if (S.devs[id] && S.devs[id].net != f.net) delete S.devs[id];
+		if (!f.mac) for (let mac, d in S.devs) if (d.ip == ip && d.net == f.net && index(mac, 'ip:') != 0 && index(mac, '@') < 0 && now - d.last < 600) { id = mac; break; }
+		f.id = id;
+		// 找到真实身份后迁移临时窗口；去掉旧条，不能同时延续两份计时。
+		if (f.mac && S.devs[tmp]) {
+			if (!S.devs[id]) S.devs[id] = S.devs[tmp];
+			delete S.devs[tmp]; delete S.base[tmp];
+		}
+		// 同一个 MAC 有多个地址时合并流量，避免最后一个空闲地址覆盖活跃地址。
+		if (seen[id]) {
+			for (let k in ['up_b', 'dn_b', 'up_p', 'dn_p', 'new_conn']) seen[id][k] += f[k] ?? 0;
+			seen[id].top = [...(seen[id].top ?? []), ...(f.top ?? [])];
+		}
+		else seen[id] = { ...f, ip };
+
 	}
 	for (let mac, D in S.devs) if (!seen[mac] && now - D.last < 600) seen[mac] = { mac, host: D.host, net: D.net, up_b: 0, dn_b: 0, up_p: 0, dn_p: 0, new_conn: 0, top: [] };
 	for (let mac, f in seen) {
 		const D = S.devs[mac] ??= { host: f.host ?? '', net: f.net, pps: [], kbs: [], nw: [], raw: [], burstT: 0, burstB: 0.0, hold: 0, hitT: -1e9, sess: [], nextSample: 0, learning: false, last: now };
 		if (f.dn_p + f.up_p > 0 || f.new_conn > 0) D.last = now;
 		if (f.host) D.host = f.host;
+		if (f.ip) D.ip = f.ip;
 		if (f.net) D.net = f.net;
 		const B = baseFor(S, mac, D.host, now);
 		// 先看到设备、后拿到名字（DHCP 晚报主机名）：补上名字，按名字重新分类型
@@ -143,7 +180,7 @@ export function step(S, devs, dt, now, ctx) {
 
 		const shown = use ? (why || (pre || D.holdPre ? 'prefetch' : 'hold')) : '';
 		D.lastWhy = shown;
-		out[mac] = { on: use, why: shown, net: D.net, type: B.type, learned: base.learned };
+		out[mac] = { mac: match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}/)?.[0] ?? null, on: use, why: shown, net: D.net, type: B.type, learned: base.learned };
 		if (use && D.net) groups[D.net] = true;
 	}
 	return { groups, devs: out };

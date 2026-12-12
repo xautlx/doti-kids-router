@@ -43,7 +43,13 @@ export function limitRuleset(nets, free) {
 	let s = 'table inet ' + t + '\ndelete table inet ' + t + '\n';
 	if (!length(nets)) return s;
 	s += 'table inet ' + t + ' {\n\tchain kidcap {\n\t\ttype filter hook forward priority -200; policy accept;\n';
-	for (let n in nets) {
+	for (let n in filter(nets, n => n.closed)) {
+		// 主动关闭没有内网或云端白名单例外；inet 双向规则同时覆盖 IPv4 和 IPv6。
+		if (n.closed) {
+			for (let dir in ['iifname', 'oifname']) s += sprintf('\t\t%s "%s" counter drop comment "%s_closed"\n', dir, n.dev, n.key);
+		}
+	}
+	for (let n in filter(nets, n => !n.closed)) {
 		if (n.lanFree) s += sprintf('\t\tiifname "%s" ip daddr %s accept\n\t\toifname "%s" ip saddr %s accept\n', n.dev, PRIVATE, n.dev, PRIVATE);
 		if (length(free ?? [])) {
 			const set = '{ ' + join(', ', free) + ' }';

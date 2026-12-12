@@ -4,13 +4,13 @@
 import * as fs from 'fs';
 import { classify, nextOf, segOf, step as ctlStep, toEngine, today } from 'doti.engine';
 import { TABLES as NFT, apply as nftApply, baseRuleset, dnsRuleset, freeIpList, isPrivate, limitRuleset, listJSON, parseCounters, parseDrops, removeAll } from 'doti.nft';
-import { features, parseConntrack, parseLeases, parseSets, parseStations, prefixes } from 'doti.calib';
+import { features, parseConntrack, parseLeases, parseNeighbors, parseSets, parseStations, prefixes } from 'doti.calib';
 import { create as detCreate, save as detSave, step as detStep } from 'doti.detect';
 import { DOH_IPS, counts as blockCounts, mainConf as blockMain, pickDir as blockDir } from 'doti.block';
 import { cleanDomain, cleanText, defaultRouterName, defaults as settingsDefaults, merge as settingsMerge, LAN_FREE_DEFAULT, ALLOW_DOH_DEFAULT, NAME_MAX, NET_KEYS } from 'doti.settings';
 import { make as opsMake } from 'doti.ops';
 import { doneOf, keyState, remember, snapshotOf, snapshotReport, urgent as remoteUrgent } from 'doti.remote';
-import { adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
+import { enabledOf, adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
 import { follow as rootFollow, init as rootInit, kind as rootKind, release as rootRelease, temp as rootTemp } from 'doti.rootpw';
 import { add as usageAdd, counts as usageCounts, countsKeep, devInfo, expired as usageExpired, onlineMin, pending as usagePending, toApi as usageApi, trendPush } from 'doti.usage';
 import { append as evAppend, step as evStep } from 'doti.events';
@@ -23,9 +23,11 @@ import { make as accountMake } from 'doti.account';
 import { collect as envCollect } from 'doti.env';
 import { check as hcCheck, fixDone, fixing, fixMark, fixPlan } from 'doti.health';
 import { plan as restorePlan } from 'doti.restore';
+import { settle as portSettle, supported as portSupported } from 'doti.portmove';
+import { giveBack as portGiveBack, layout as portLayout, physical as portPhysical, linked } from 'doti.port';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
 
-const VERSION = '2.3.7';
+const VERSION = '2.4.0';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -186,7 +188,7 @@ function loadConf(id) {
 	let s = readJson(etc('settings.json'), null);
 	if (!s) { s = settingsDefaults(keys, id.code); writeJson(etc('settings.json'), s); }
 	return { nets: ns, settings: s, today: readJson(etc('today.json'), null) ?? { seq: 0, plans: {} },
-		member: readJson(etc('member.json'), null), parents: readJson(etc('parents.json'), null) };
+		member: readJson(etc('member.json'), null), parents: readJson(etc('parents.json'), null), off: readJson(etc('netoff.json'), null) ?? {} };
 }
 function netSettings(c, key) { for (let n in c.settings.networks) if (n.key == key) return n; return null; }
 
@@ -214,7 +216,7 @@ function snapshot(ns) {
 	const sta = {};
 	for (let ifc in split(sh(cfg.iw + " dev 2>/dev/null | awk '/Interface/{print $2}'"), '\n'))
 		if (ifc) { const x = parseStations(sh(sprintf('%s dev %s station dump 2>/dev/null', cfg.iw, ifc))); for (let mac in keys(x)) sta[mac] = x[mac]; }
-	return { text, sets: parseSets(text, ns), ct: parseConntrack(fs.readfile(cfg.conntrack), prefixes(ns)), sta, leases: parseLeases(fs.readfile(cfg.leases)), ready: true };
+	return { text, sets: parseSets(text, ns), ct: parseConntrack(fs.readfile(cfg.conntrack), prefixes(ns)), sta, leases: parseLeases(fs.readfile(cfg.leases)), neighbors: parseNeighbors(sh((getenv('DOTI_IP') || 'ip') + ' -4 neigh show 2>/dev/null'), ns), ready: true };
 }
 
 // ---------- 运行时状态 ----------
@@ -297,7 +299,7 @@ function dnsAlive(key) {
 	// 每圈都查三次：看 /proc 不起进程；没有 /proc（测试机）才用 kill -0
 	return fs.stat('/proc/self') ? fs.stat('/proc/' + pid) != null : system(sprintf('kill -0 %d 2>/dev/null', pid)) == 0;
 }
-function blockTick(c) {
+function blockTick(c, en) {
 	const d = blockDir(etc('blocklist'), readJson(etc('blocklist/manifest.json'), null), cfg.blocklist, readJson(cfg.blocklist + '/manifest.json', null));
 	const custom = filter(map(c.settings.block?.custom ?? [], cleanDomain), x => x);
 	const texts = {};
@@ -314,11 +316,11 @@ function blockTick(c) {
 		if (changed) log('屏蔽名单更新：v' + (d[1]?.ver ?? 0) + '，' + join(' ', map(c.settings.networks ?? [], n => n.key + ':' + join('/', n.block?.categories ?? []) + (length(n.block?.off ?? []) ? '(关 ' + length(n.block.off) + ')' : ''))) + '，自定义 ' + length(custom));
 		blkConf = all;
 	}
-	// 只转在跑的那几个网络；某个网络的屏蔽 DNS 没在跑，这个网络先用系统 DNS。
+	// 只转启用着的网络里在跑的那几个；某个网络的屏蔽 DNS 没在跑，这个网络先用系统 DNS。
 	// 程序启动 10 分钟内不记错（按程序启动算，不按开机算：装到开机很久的路由器上时，DNS 进程刚被拉起来还没就绪）
 	const ports = {}, devs = [];
-	for (let n in c.nets) if (index(NET_KEYS, n.key) >= 0 && dnsAlive(n.key)) { push(devs, n.dev); ports[n.dev] = dnsPort(n.key); }
-		else if (index(NET_KEYS, n.key) >= 0 && mono() - runStart > 600) errNote('dns', n.key + ' 的屏蔽名单 DNS 没在跑，先用系统 DNS');
+	for (let n in c.nets) if (index(NET_KEYS, n.key) >= 0 && en[n.key] !== false && dnsAlive(n.key)) { push(devs, n.dev); ports[n.dev] = dnsPort(n.key); }
+		else if (index(NET_KEYS, n.key) >= 0 && en[n.key] !== false && mono() - runStart > 600) errNote('dns', n.key + ' 的屏蔽名单 DNS 没在跑，先用系统 DNS');
 	sort(devs);
 	// 拦加密 DNS 的网络（家长打开了「拦截加密 DNS」，即 allowDoh 为假）；默认放行，DNS 照样走屏蔽名单
 	const guard = filter(devs, x => { for (let n in c.nets) if (n.dev == x) return !(netSettings(c, n.key)?.allowDoh ?? ALLOW_DOH_DEFAULT); return false; });
@@ -353,17 +355,30 @@ function parentPwSet(code) {
 	pwSetCache = { g, at: m, v: parentHasPassword(wifiLoad(wifiBins()), code) };
 	return pwSetCache.v;
 }
-// 快照里的 WiFi 段：各孩子 WiFi 的名字和开关、家长 WiFi 名和设没设密码（不带密码）；名字、密码状态和 parentPwSet 一样缓存
+// 无线配置里各孩子网络的情况：有没有自己的热点、热点的名字。每圈都要用，但很少变，配置变了（gen）或过了 60 秒才重读
 let wifiNameCache = null;
-function wifiView(code, nets, on) {
+function kidWifiOf(nets) {
 	const m = mono(), g = gen();
 	if (!wifiNameCache || wifiNameCache.g != g || m - wifiNameCache.at >= 60) {
-		const o = wifiLoad(wifiBins()), names = {};
-		for (let n in nets) names[n.key] = ifacesOf(o, kidNet(n.key))[0]?.ssid ?? '';
-		wifiNameCache = { g, at: m, names };
+		const o = wifiLoad(wifiBins()), names = {}, has = {}, off = {};
+		for (let n in nets) { const ifs = ifacesOf(o, kidNet(n.key)); names[n.key] = ifs[0]?.ssid ?? ''; has[n.key] = length(ifs) > 0; off[n.key] = !enabledOf(n.key, null, ifs); }
+		wifiNameCache = { g, at: m, names, has, off };
 	}
-	return { kids: map(nets, n => ({ key: n.key, ssid: wifiNameCache.names[n.key] ?? '', on: on ? !!on[n.key] : null })),
+	return wifiNameCache;
+}
+// 快照里的 WiFi 段：各孩子 WiFi 的名字和开关、家长 WiFi 名和设没设密码（不带密码）
+function wifiView(code, nets, on) {
+	const w = kidWifiOf(nets);
+	return { kids: map(nets, n => ({ key: n.key, ssid: w.names[n.key] ?? '', on: on ? !!on[n.key] : null })),
 		parent: { ssid: adminSsid(code), set: parentPwSet(code) } };
+}
+// 网口清单（上报给云端、后台状态页显示用）：各网口的序号、绑在哪个孩子网络、现在插没插线。
+// 归属很少变，配置变了（gen）或过了 5 分钟才重读；插没插线每次现读
+let portCache = null;
+function portsOf() {
+	const m = mono(), g = gen();
+	if (!portCache || portCache.g != g || m - portCache.at >= 300) portCache = { g, at: m, lay: portLayout(sh(cfg.uci + ' -q show network 2>/dev/null'), nets(), p => portSupported(p, { sysnet: cfg.sysnet, physical: portPhysical })) };
+	return map(portCache.lay.ports, p => ({ n: p.n, name: p.name, net: p.net, link: linked(fs.readfile(cfg.sysnet + '/' + p.name + '/carrier')) }));
 }
 // 最近一次报到（升级程序报的，或没装升级程序时主程序自己报的，取晚的）和上次升级结果
 function updRecords() {
@@ -376,7 +391,7 @@ function routerStatus(id, c) {
 	return { code: id.code, name: c.settings.routerName, version: VERSION, wan: wanUp(), registered: !!id.registered,
 		...(ck?.at ? { lastCheckin: ck.at } : {}), ...(upd ? { upgradedAt: upd } : {}),
 		...(c.member?.x ? { member: c.member.x } : {}),
-		parentWifiPassword: parentPwSet(id.code), clockSynced: exists(tmp('clock')) };
+		parentWifiPassword: parentPwSet(id.code), clockSynced: exists(tmp('clock')), ports: portsOf() };
 }
 
 function saveBaseline() {
@@ -421,15 +436,17 @@ function sample(c, m, t, lt, dt) {
 		active = r.groups;
 		devUse = {};
 		for (let ip, f in devf) {
-			if (!f.mac || !f.net) continue;
-			const u = (devUse[f.net] ??= {})[f.mac] ??= { on: !!r.devs[f.mac]?.on, d: 0, u: 0 };
+			if (!f.id || !f.net) continue;
+			const u = (devUse[f.net] ??= {})[f.mac || f.id] ??= { on: r.devs[f.id]?.net == f.net && !!r.devs[f.id]?.on, d: 0, u: 0 };
 			u.d += f.dn_b; u.u += f.up_b;
 		}
 		for (let mac, x in r.devs) {
-			if (x.on && x.net) (devUse[x.net] ??= {})[mac] ??= { on: true, d: 0, u: 0 };
+			if (x.on && x.net) (devUse[x.net] ??= {})[x.mac || mac] ??= { on: true, d: 0, u: 0 };
 			x.host = det.base[mac]?.host ?? '';
 		}
-		writeJson(tmp('devices.json'), r.devs);
+		const shown = {};
+		for (let id, d in r.devs) shown[d.mac || id] = d;
+		writeJson(tmp('devices.json'), shown);
 	}
 	snapPrev = snap;
 	return { cnt, active, devUse };
@@ -445,8 +462,9 @@ function wifiNow(c, m) {
 	return on;
 }
 // 一个孩子网络这一步：网速、状态机、要网、上网记录、状态变化，回 { key, dev, limited, kbps, lanFree, net（上报的网络状态）}
+// 家长关闭的网络阻断转发，不计使用时间；绑定和地址保留。
 function netStep(n, ns, x) {
-	const k = n.key, dt = x.dt, t = x.t, lt = x.lt, on = x.on;
+	const k = n.key, dt = x.dt, t = x.t, lt = x.lt, on = x.on, off = x.en[k] === false;
 	const cur = x.cnt[k] ?? { bytes: 0, pkts: 0, up: 0, dn: 0 }, p = prev[k];
 	const okc = p && dt > 0 && cur.bytes >= p.bytes;
 	const db = okc ? cur.bytes - p.bytes : 0, dp = okc && cur.pkts >= p.pkts ? cur.pkts - p.pkts : 0;
@@ -454,26 +472,27 @@ function netStep(n, ns, x) {
 	let speed = null;
 	if (okc) { speed = { down: int(ddn / dt), up: int(dup / dt) }; trendPush(trend, k, speed.down, speed.up, TREND_N); }
 	prev[k] = cur;
-	const inUse = x.active ? !!x.active[k] : classify(db, dp, dt) != 'idle';
+	const inUse = !off && (x.active ? !!x.active[k] : classify(db, dp, dt) != 'idle');
 	const r = ctlStep(toEngine(ns), st[k], x.c.today.plans[k], { now: t, lt, today: x.day, dt, inUse });
 	st[k] = r[0];
 	const o = r[1];
 	const dr = x.drops[k] ?? 0, dd = dr >= (dropPrev[k] ?? 0) ? dr - (dropPrev[k] ?? 0) : dr;
 	dropPrev[k] = dr;
-	if (dt > 0) {
+	if (dt > 0 && !off) {
 		busyStep(k, o.limited, dd > 0 || inUse);
 		usageAdd(usage, k, lt.hour, o.limited, inUse ? dt : 0, ddn / 1024.0, dup / 1024.0, x.devUse?.[k]);
 	}
+	else if (dt > 0) { busy[k] = false; busyHit[k] = busyMiss[k] = want[k] = 0; }
 	const sg = segFor(o, t, !!busy[k]);
 	// 临时开放到点后 today.json 里还留着这条安排（当天有效），状态里只报还在生效的
 	const p0 = x.c.today.plans[k], plan = p0 && (p0.action != 'open' || p0.until > t) ? p0 : null;
-	const period = on && !on[k] ? 'wifiOff' : o.period;
+	const period = off ? 'wifiOff' : o.period, wifiOn = x.has[k] ? (on ? !!on[k] : null) : null;
 	const er = evStep(evMem[k], { period, periodName: o.periodName, remainSec: o.remainSec, next: sg.next,
-		plan: p0, planOn: !!plan, inUse, wifiOn: on ? !!on[k] : null, ver: ns.ver, rules: ns, who: x.who[k], cancel: x.c.today.cancel?.[k], boot: evBoot }, t);
+		plan: p0, planOn: !!plan, inUse, wifiOn, ver: ns.ver, rules: ns, who: x.who[k], cancel: x.c.today.cancel?.[k], boot: evBoot }, t);
 	evMem[k] = er[0];
 	if (usage) evAppend(usage, k, er[1]);
-	return { key: k, dev: n.dev, limited: o.limited, kbps: ns.limitKbps ?? LIMIT_KBPS, lanFree: lanFreeOf(ns), net: {
-		key: k, name: ns.name, wifiOn: on ? !!on[k] : null,
+	return { key: k, dev: n.dev, closed: off, limited: !off && o.limited, kbps: ns.limitKbps ?? LIMIT_KBPS, lanFree: lanFreeOf(ns), net: {
+		key: k, name: ns.name, wifiOn, enabled: !off,
 		period, periodName: o.periodName,
 		since: sg.since, ...(sg.next ? { next: sg.next } : {}),
 		remainSec: o.remainSec, surfMin: ns.surfMin, limitMin: ns.limitMin, dailyMaxMin: ns.dailyMaxMin,
@@ -483,14 +502,19 @@ function netStep(n, ns, x) {
 }
 // 限速规则：限速中的网络变了（或到了定期重下的时候）才重下
 function limitApply(outs, m) {
-	const lim = map(filter(outs, o => o.limited), o => ({ key: o.key, dev: o.dev, kbps: o.kbps, lanFree: o.lanFree }));
-	const key = join(',', sort(map(lim, x => x.dev + '@' + x.kbps + (x.lanFree ? '+lan' : '')))) + '|' + ipKey();
+	const lim = map(filter(outs, o => o.limited || o.closed), o => ({ key: o.key, dev: o.dev, kbps: o.kbps, lanFree: o.lanFree, closed: o.closed }));
+	const key = join(',', sort(map(lim, x => x.dev + '@' + (x.closed ? 'closed' : x.kbps) + (x.lanFree ? '+lan' : '')))) + '|' + ipKey();
 	if (key == limitKey && m - lastLimit < REAPPLY) return;
 	if (nftApply(cfg.nft, tmp('limit.nft'), limitRuleset(lim, freeIps)) == 0) {
 		if (key != limitKey) log('限速网络：' + (join(' ', map(lim, x => x.key)) || '无'));
 		limitKey = key; lastLimit = m;
 	}
-	else if (key != limitFail) { errNote('nft', '限速规则下发失败，见 ' + tmp('limit.nft')); limitFail = key; }
+	else {
+		// 下发失败不能继续保留上一次的关闭规则；意图仍保存，下一圈重试。
+		nftApply(cfg.nft, tmp('fail-open.nft'), removeAll);
+		baseKey = blkKey = limitKey = null;
+		if (key != limitFail) { errNote('nft', '管控规则下发失败，已尝试放开网络，见 ' + tmp('limit.nft')); limitFail = key; }
+	}
 }
 // 写这一圈的结果：状态机（内存盘每圈、闪存每小时）、今天的上网记录、网速曲线、状态（局域网接口、远程同步读它）
 function persist(id, c, outs, t, lt, on) {
@@ -507,6 +531,8 @@ function persist(id, c, outs, t, lt, on) {
 	writeJson(tmp('snapshot.json'), lastSnap);
 }
 
+// 各孩子网络这一圈是不是启用着（上一次的，变了记一行日志）
+let enPrev = {};
 function tick(id, c) {
 	const m = mono();
 	const dt = lastTick == null ? 0 : min(DT_MAX, m - lastTick);
@@ -517,15 +543,20 @@ function tick(id, c) {
 	baseApply(c);
 	const smp = sample(c, m, t, lt, dt);
 	const drops = length(filter(keys(limitedNow), k => limitedNow[k])) ? parseDrops(listJSON(cfg.nft, NFT.limit)) : {};
-	const on = wifiNow(c, m);
+	const on = wifiNow(c, m), w = kidWifiOf(c.nets), has = w.has;
+	// 持久意图优先；旧版本未保存意图的网络继承无线 UCI 开关，不依赖运行态。
+	const en = {};
+	for (let n in c.nets) en[n.key] = type(c.off[n.key]) == 'bool' ? !c.off[n.key] : !w.off[n.key];
+	for (let k in keys(en)) if (enPrev[k] != null && enPrev[k] != en[k]) log(k + (en[k] ? ' 已启用' : ' 已停用：阻断联网，保留网口绑定、不计时'));
+	enPrev = en;
 	if (day != evDay) { evMem = {}; evDay = day; }
 	// 谁刚改了规则、开关了 WiFi（局域网接口写的，两分钟内有效）
-	const x = { c, t, lt, day, dt, on, drops, cnt: smp.cnt, active: smp.active, devUse: smp.devUse, who: readJson(tmp('who.json'), null) ?? {} };
+	const x = { c, t, lt, day, dt, on, has, en, drops, cnt: smp.cnt, active: smp.active, devUse: smp.devUse, who: readJson(tmp('who.json'), null) ?? {} };
 	const outs = [];
 	for (let n in c.nets) { const ns = netSettings(c, n.key); if (ns) push(outs, netStep(n, ns, x)); }
 	for (let o in outs) limitedNow[o.key] = o.limited;
 	evBoot = null;
-	blockTick(c);
+	blockTick(c, en);
 	if (det?.dirty && m - lastBaseSave >= BASE_SAVE) saveBaseline();
 	limitApply(outs, m);
 	persist(id, c, outs, t, lt, on);
@@ -806,21 +837,43 @@ function claimStep(id) {
 	}
 }
 
+// 失败后重试保留完整还口名单，包括已从孩子桥删掉、尚未成功加入主桥的口。
+function returnTargets(lay) {
+	const out = {}, old = readJson(etc('port-return.json'), []);
+	for (let p in old) if (match(p?.name ?? '', /^[a-zA-Z0-9_-]+$/)) out[p.name] = { name: p.name, bridge: lay.main.name };
+	for (let p in lay.ports) if (p.net != null) out[p.name] = { name: p.name, bridge: lay.main.name };
+	return values(out);
+}
+function returnCommands(lay, back, targets) {
+	const cmds = filter(back[0], a => a[0] != 'add_list');
+	for (let p in targets) if (index(lay.main.ports, p.name) < 0) push(cmds, ['add_list', 'network.' + lay.main.sec + '.ports=' + p.name]);
+	return cmds;
+}
+
 // 解除绑定并清除数据
 function unbind(remote) {
 	ensureDirs();
 	const old = identity();
-	if (!remote && old.registered) {
-		const r = call(old, 'unbind', {});
-		log(r?.ok ? '已通知云端删除备份' : '通知云端失败，照样清除本机数据');
-	}
 	const r = withLock(() => {
-		for (let f in ['parents.json', 'today.json', 'member.json', 'cmds.json', 'baseline.json', 'state.json', 'identity.json', 'backup.json', 'devnames.json'])
+		const ns = nets(), b = wifiBins();
+		const lay = portLayout(sh(b.uci + ' -q show network 2>/dev/null'), ns), back = portGiveBack(lay);
+		const targets = returnTargets(lay);
+		if (length(targets) && !lay.main.bridge) return { error: '主网络不是可还原网桥' };
+		if (length(targets) && !writeJson(etc('port-return.json'), targets)) return { error: '网口还原计划未能保存' };
+		for (let a in returnCommands(lay, back, targets)) if (system([b.uci, '-q', a[0], a[1]]) != 0) return { error: '网口配置未能还原' };
+		if (length(targets)) {
+			if (system(b.uci + ' commit network') != 0) return { error: '网口配置未能保存' };
+			const mv = portSettle(targets, { sysnet: cfg.sysnet, ubus: cfg.ubus });
+			if (!mv.ok) return { error: '网口还原未完成：' + mv.stage + ' ' + (mv.port ?? '') };
+			fs.unlink(etc('port-return.json'));
+			log('解除绑定：' + length(targets) + ' 个网口还回主网络');
+		}
+		for (let f in ['parents.json', 'today.json', 'member.json', 'cmds.json', 'baseline.json', 'state.json', 'identity.json', 'backup.json', 'devnames.json', 'netoff.json'])
 			fs.unlink(etc(f));
 		for (let f in (fs.lsdir(etc('usage')) ?? [])) fs.unlink(etc('usage/' + f));
-		const id = newIdentity(), ns = nets();
+		const id = newIdentity();
 		writeJson(etc('settings.json'), settingsDefaults(map(ns, n => n.key), id.code));
-		const b = wifiBins(), o = wifiLoad(b), cmds = [];
+		const o = wifiLoad(b), cmds = [];
 		for (let n in ns) {
 			const pw = randDigits(8);
 			for (let f in ifacesOf(o, kidNet(n.key))) {
@@ -836,16 +889,25 @@ function unbind(remote) {
 		}
 		for (let x in cmds) system(b.uci + ' ' + x);
 		system(b.uci + ' commit wireless');
-		system('(sleep 2; ' + b.wifi + ' reload) >/dev/null 2>&1 &');
+		system('(sleep 2; ' + b.wifi + ' reload' + ') >/dev/null 2>&1 &');
 		const dflt = preinstallPw();
 		if (rootRelease(sha256, dflt)) log(dflt ? 'root 密码改回出厂默认密码（预装）' : 'root 密码是跟着家长 WiFi 设的，已清空');
 		return id;
-	});
-	if (r[1]) { errNote('store', '解除绑定：拿不到锁'); return 1; }
+	}, null, 60);
+	if (r[1] || r[0]?.error) { errNote('store', r[0]?.error ?? '解除绑定：拿不到锁'); return 1; }
 	writeText(tmp('claim-from'), '' + mono());
 	writeText(tmp('claim-src'), remote ? 'wipe' : 'unbind');
 	writeJson(etc('why.json'), { why: remote ? 'wipe' : 'unbind', prev: old.code ?? '' });   // 新身份登记时告诉云端为什么换了身份（260 A6）
 	bumpGen();
+	// 还口和本地清理成功后才删除云端备份；旧身份的回包不能改写刚生成的新身份。
+	if (!remote && old.registered) {
+		let notified = false;
+		try {
+			const reply = cloudPost(hmacSha256, old, 'unbind', now(), {}, tmp());
+			notified = reply?.ok || reply?.error == 'NOT_REGISTERED';
+		} catch (e) {}
+		log(notified ? '已通知云端删除备份' : '通知云端失败，本机已解除绑定');
+	}
 	log('已解除绑定并清除数据，新编号 ' + r[0].code);
 	return 0;
 }
@@ -1321,20 +1383,32 @@ function uninstallRun(cmd) {
 }
 
 // 卸载时还原（包的卸载脚本在不是升级时调）：撤掉一点守护加的网络、WiFi、防火墙、网页服务设置；
-// 接管的家长 WiFi 改回原名、去掉密码；root 密码还是我们设的就清空（预装的改回出厂默认密码）。之后在后台重载网络和 WiFi
+// 接管的家长 WiFi 改回原名、去掉密码；划给孩子网络的网口还回主网络的桥；root 密码还是我们设的就清空（预装的改回出厂默认密码）。之后在后台重载网络和 WiFi
 function restore() {
 	const show = {};
 	for (let c in [ 'wireless', 'network', 'dhcp', 'firewall', 'uhttpd' ]) show[c] = sh(cfg.uci + ' -q show ' + c + ' 2>/dev/null');
 	const p = restorePlan(show, readJson(etc('orig-wifi.json'), null));
+	// 还口的命令排在删孩子网络的节前面（节删了就没法从里面拿口了），同一次提交
+	const lay = portLayout(show.network, nets()), back = portGiveBack(lay);
+	const targets = returnTargets(lay);
+	if (length(targets) && !lay.main.bridge) { log('卸载：主网络不是可还原网桥'); return 1; }
+	if (length(targets) && !writeJson(etc('port-return.json'), targets)) { log('卸载：网口还原计划未能保存'); return 1; }
+	for (let a in returnCommands(lay, back, targets)) if (system([cfg.uci, '-q', a[0], a[1]]) != 0) { log('卸载：网口还原配置失败'); return 1; }
 	for (let c in p.cmds) system(cfg.uci + ' -q ' + c + ' >/dev/null 2>&1');
-	for (let c in p.confs) system(cfg.uci + ' commit ' + c + ' >/dev/null 2>&1');
+	if (length(targets) && index(p.confs, 'network') < 0) push(p.confs, 'network');
+	for (let c in p.confs) if (system(cfg.uci + ' commit ' + c + ' >/dev/null 2>&1') != 0) { log('卸载：配置保存失败 ' + c); return 1; }
+	if (back[1]) log('卸载：' + back[1] + ' 个网口还回主网络');
 	for (let x in p.wifi) log(x.ssid != '' ? '卸载：家长 WiFi 改回原名「' + x.ssid + '」、去掉密码' : '卸载：家长 WiFi 去掉密码（没记原名，名字没改）');
 	const root = rootRelease(sha256, preinstallPw());
 	if (root) log('卸载：root 密码是一点守护设的，已' + (preinstallPw() ? '改回出厂默认密码' : '清空'));
 	// 下次再装时重新建家长 WiFi、重新记原名
 	fs.unlink(etc('admin-wifi')); fs.unlink(etc('orig-wifi.json'));
-	if (!getenv('DOTI_NORELOAD'))
+	if (!getenv('DOTI_NORELOAD')) {
+		const mv = portSettle(targets, { sysnet: cfg.sysnet, ubus: cfg.ubus });
+		if (!mv.ok) { log('卸载：网口换址触发失败 ' + mv.stage); return 1; }
+		fs.unlink(etc('port-return.json'));
 		system('( sleep 2; /etc/init.d/network reload; wifi reload; /etc/init.d/firewall reload; /etc/init.d/dnsmasq reload; /etc/init.d/uhttpd restart ) </dev/null >/dev/null 2>&1 &');
+	}
 	print(sprintf('%J\n', { wifi: p.wifi, root, n: length(p.cmds) }));
 	return 0;
 }
@@ -1347,12 +1421,19 @@ function byeInfo() {
 	return { wifi: map(p.wifi, x => ({ now: w[x.sec]?.ssid ?? '', to: x.ssid })), root: preinstallPw() ? 'preinstall' : k, why: BYE_WHY };
 }
 
+// 各孩子网络家长起的名字 { k1: 大宝的网络 }（后台状态页显示网口绑在哪个网络用）
+function netNamesOf() {
+	const out = {};
+	for (let n in readJson(etc('settings.json'), null)?.networks ?? []) out[n.key] = n.name ?? n.key;
+	return out;
+}
 // 基本状态（路由器管理页 LuCI 只读显示用）：不含设备 ID、密钥、密码（rootTemp 是公开的临时默认密码）
 function info() {
 	const id = readJson(etc('identity.json'), null) ?? {}, st = fs.stat(tmp('status.json'));
 	const u = updRecords(), ck = u.ck, up = u.up;
 	return { version: VERSION, released: trim(fs.readfile('/usr/share/doti/released') ?? ''), updater: updaterVersion(), running: exists(tmp('running')) && !!st && now() - st.mtime < 90,
 		code: id.code ?? '', registered: !!id.registered, parents: length(readJson(etc('parents.json'), null)?.parents ?? []), kidNets: length(nets()),
+		ports: portsOf(), netNames: netNamesOf(),
 		parentWifi: adminSsid(id.code), claimLeft: bound() ? 0 : claimLeft(mono()), lastCheckin: ck?.at ?? 0, rootTemp: rootTempNote(),
 		...(up ? { lastUpgrade: { from: up.prev, to: up.to, result: up.result, reason: up.reason ?? '', at: up.at } } : {}),
 		health: readJson(tmp('health.json'), null), install: readJson(etc('install.json'), null),
