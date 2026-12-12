@@ -71,12 +71,13 @@ upd_step() {
 	else say "  也可以手工补装：opkg update && opkg install $UF"; fi
 }
 
-# 结尾说明：新装 / 更新 / 同版本重装；已绑定的只说设置和绑定都还在，没绑定的交代家长 WiFi 和临时 root 密码
+# 结尾说明：新装 / 更新 / 同版本检查；已绑定的只说设置和绑定都还在，没绑定的交代家长 WiFi 和临时 root 密码
 done_msg() {   # done_msg 原来的版本（新装为空） 这次的版本
 	bound=""; grep -q '"o"' "$ETCD/parents.json" 2>/dev/null && bound=1
 	if [ -z "$1" ]; then say "✓ 安装完成（$2）${3:+，用时 $3 秒}"
 	elif [ "$1" = "$2" ]; then say "✓ 已经是最新版 $2${3:+（用时 $3 秒）}${bound:+，设置和绑定都还在，照常使用即可}"
 	else say "✓ 已更新到 $2（原来是 $1）${3:+，用时 $3 秒}${bound:+，设置和绑定都还在，照常使用即可}"; fi
+	[ "$1" = "$2" ] && say "主程序未重装；如需修复程序文件，请使用不同版本的修复包，不要强制重装。"
 	[ -n "$bound" ] && return 0
 	code=$(sed -n 's/.*"code": *"\([0-9A-Z]*\)".*/\1/p' "$ETCD/identity.json" 2>/dev/null)
 	say "1–2 分钟后会出现不用密码的 WiFi「DOTI-${code:-XXXX}-ADMIN」，手机连上它，打开微信小程序「一点守护」按提示绑定。"
@@ -229,6 +230,14 @@ inst() {
 	done
 	[ -n "$got" ] && return "$rc"
 	return 2
+}
+# 同版本仅检查组件，不声称已经覆盖修复了程序文件。
+inst_main() {   # 原版本 目标版本 包文件
+	if [ "$1" = "$2" ]; then
+		say "主程序已经是 $2，保留现有程序和配置，只检查组件。"
+		return 0
+	fi
+	inst "$3"
 }
 # 各 wifi-device 的 type 去重、逗号分隔（mac80211 = 开源驱动）
 wdrv_of() { uci -q show wireless 2>/dev/null | sed -nE "s/^wireless\.[^.]+\.type='?([^']*)'?$/\1/p" | sort -u | tr '\n' ',' | sed 's/,$//'; }
@@ -399,7 +408,7 @@ if [ -n "$UFILE" ]; then
 fi
 STEP=install
 : > "$TMP/out"   # 装不上时按主程序这次的输出认原因
-inst "$TMP/$FILE"; r=$?
+inst_main "$prev" "$ver" "$TMP/$FILE"; r=$?
 [ $r = 2 ] && STEP=feeds && die "软件源连不上：国内镜像和系统的软件源都连不上，请检查路由器能不能上网，稍后再试"
 if [ $r != 0 ]; then
 	WHY=$(why_of "$TMP/out" $r)

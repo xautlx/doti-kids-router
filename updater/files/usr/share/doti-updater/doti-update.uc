@@ -3,7 +3,7 @@
 'use strict';
 import * as fs from 'fs';
 
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 const PKG = 'doti-kids-router', UPKG = 'doti-kids-router-updater';
 const cfg = {
 	dir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
@@ -390,25 +390,6 @@ function curOk(v) {
 	if (!fs.stat(cur()) || c?.version != v) return false;
 	return c.sha256 == null || sha256file(cur()) == c.sha256;
 }
-// apk 装本地包也会先下载全部软件源索引（官方源在国内要一两分钟），先不联网装，缺依赖再联网
-// opkg 装本地包要的依赖本机没有（新版本加了依赖，路由器上又没有软件源列表）会装不上：更新软件源列表再装，
-// 官方源在国内偶尔下载失败，最多再试两次
-function pkgInstall(f) {
-	if (pm() != 'apk') {
-		const cmd = sprintf('%s install --force-reinstall --force-downgrade %s >/dev/null 2>&1', cfg.opkg, shq(f));
-		if (system(cmd) == 0) return true;
-		for (let i = 1; i <= 2; i++) {
-			log(sprintf('装不上（可能缺依赖），更新软件源列表后再装（第 %d 次）', i));
-			// 软件源连不上时 opkg update 可能卡很久：限 5 分钟
-			system(sprintf('(%s update >/dev/null 2>&1 & p=$!; (sleep 300; kill $p) >/dev/null 2>&1 & w=$!; wait $p; kill $w) >/dev/null 2>&1', cfg.opkg));
-			if (system(cmd) == 0) return true;
-		}
-		return false;
-	}
-	return system(sprintf('%s add --allow-untrusted --no-network %s >/dev/null 2>&1', cfg.apk, shq(f))) == 0 ||
-		system(sprintf('%s add --allow-untrusted %s >/dev/null 2>&1', cfg.apk, shq(f))) == 0;
-}
-
 // ---------- 主程序的状态 ----------
 function identity() { return readJson(cfg.etc + '/identity.json', {}); }
 function mainVersion() { const v = match(fs.readfile(cfg.main) ?? '', /const VERSION = '([^']+)'/); return v ? v[1] : ''; }
@@ -417,6 +398,30 @@ function installed() {
 		? match(sh(cfg.apk + ' list -I ' + PKG + ' 2>/dev/null'), regexp('(^|\n)' + PKG + '-([0-9][0-9A-Za-z.~+_]*)-r[0-9]+ '))
 		: match(sh(cfg.opkg + ' status ' + PKG + ' 2>/dev/null'), /Version: ([0-9A-Za-z.~+-]+)/);
 	return m ? replace(m[length(m) - 1], /-[0-9]+$/, '') : mainVersion();
+}
+
+// apk 装本地包也会先下载全部软件源索引（官方源在国内要一两分钟），先不联网装，缺依赖再联网
+// opkg 装本地包要的依赖本机没有（新版本加了依赖，路由器上又没有软件源列表）会装不上：更新软件源列表再装，
+// 官方源在国内偶尔下载失败，最多再试两次
+// 相同版本不能用强制重装：opkg 会先按真正卸载调用旧包脚本，撤掉用户网络。
+// 已经写入目标版本但装包失败时也不能靠下一次 no-op 掩盖失败。
+function pkgInstall(f, ver) {
+	if (installed() == ver) { log('拒绝同版本覆盖安装；需要修复时请使用不同版本的修复包'); return false; }
+	if (pm() != 'apk') {
+		const cmd = sprintf('%s install --force-downgrade %s >/dev/null 2>&1', cfg.opkg, shq(f));
+		if (system(cmd) == 0) return true;
+		for (let i = 1; i <= 2; i++) {
+			if (installed() == ver) return false;
+			log(sprintf('装不上（可能缺依赖），更新软件源列表后再装（第 %d 次）', i));
+			// 软件源连不上时 opkg update 可能卡很久：限 5 分钟
+			system(sprintf('(%s update >/dev/null 2>&1 & p=$!; (sleep 300; kill $p) >/dev/null 2>&1 & w=$!; wait $p; kill $w) >/dev/null 2>&1', cfg.opkg));
+			if (system(cmd) == 0) return true;
+		}
+		return false;
+	}
+	if (system(sprintf('%s add --allow-untrusted --no-network %s >/dev/null 2>&1', cfg.apk, shq(f))) == 0) return true;
+	if (installed() == ver) return false;
+	return system(sprintf('%s add --allow-untrusted %s >/dev/null 2>&1', cfg.apk, shq(f))) == 0;
 }
 
 // ---------- 云端 ----------
@@ -589,9 +594,12 @@ function rollback(prev, to, why) {
 	const t0 = now();
 	fs.unlink(cfg.run + '/confirm');
 	failOpen();
-	pkgInstall(cur());
+	// 装包失败时旧版本可能还完整：只重启并体检，不做危险的同版本重装。
+	const retained = installed() == prev;
+	const restored = retained || pkgInstall(cur(), prev);
 	mainStart();
-	const w = health(prev, t0);
+	const w = restored ? health(prev, t0) : '旧版本安装失败';
+	if (retained) why += '；未重装原版本，仅尝试恢复服务';
 	if (w) failOpen();   // 回滚了还不正常：保持放开，等报到报上去
 	result(prev, to, w ? 'fail' : 'rollback', why + (w ? '；回滚后仍不正常：' + w + '，已放开网络' : ''));
 }
@@ -600,7 +608,7 @@ function rollback(prev, to, why) {
 function haveCurrent() { return curOk(installed()); }
 function install(o) {
 	const prev = installed(), p = pkgOf(o);
-	if (o.version == prev) return;
+	if (o.version == prev) { log('已经是目标版本，未重装；需要修复时请使用不同版本的修复包'); return; }
 	if (!p) { log('这个版本没有 ' + ext() + ' 包，先不升级'); return; }
 	if (freeKB() < 3 * p.size / 1024 + 64) { uerr('fail'); result(prev, o.version, 'fail', '闪存空间不够'); return; }
 	if (!haveCurrent()) { log('本地没有当前版本的包，先不升级（升了没法回滚），等下次报到取回'); return; }
@@ -620,9 +628,9 @@ function install(o) {
 	fs.unlink(cfg.run + '/confirm');
 	log(sprintf('开始升级 %s → %s（先停管控、放开网络）', prev, o.version));
 	failOpen();
-	pkgInstall(f);
+	const added = pkgInstall(f, o.version);
 	mainStart();
-	const why = health(o.version, t0);
+	const why = added ? health(o.version, t0) : '软件包安装失败';
 	if (why) rollback(prev, o.version, why);
 	else { keepNew(f, o.version); result(prev, o.version, 'ok'); }
 	fs.unlink(f);
