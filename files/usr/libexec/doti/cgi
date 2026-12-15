@@ -13,7 +13,7 @@ import { inNet, lanAddr, logger, sh } from 'doti.sys';
 import { bind as portBind, layout as portLayout, physical, linked, macOf, portNos, portOfMac, unbind as portUnbind } from 'doti.port';
 import { ready as portReady, settle as portSettle, supported as portSupported } from 'doti.portmove';
 import { make as accountMake } from 'doti.account';
-import { cut as errCut, scrub as errScrub } from 'doti.errs';
+import { chain as diagChain, pick as diagPick } from 'doti.diag';
 import { keyState, snapshotDiff, snapshotOf } from 'doti.remote';
 import { adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, enabledOf, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
 
@@ -327,14 +327,9 @@ function statusNow(c) {
 }
 H.status = (c) => ok(statusNow(c));
 
-// 诊断日志：家长点「发送诊断信息」时小程序来取，最近 200 行一点守护的日志（主程序、升级程序），清理后（MAC、IP、WiFi 名、密码）给小程序转交云端
-H.diag = (c) => {
-	const p = fs.popen((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null', 'r'), all = [];
-	if (p) { for (let l = p.read('line'); l != null && l != ''; l = p.read('line')) if (index(l, 'doti') >= 0) push(all, rtrim(l, '\n')); p.close(); }
-	const lines = [];
-	for (let i = length(all) > 200 ? length(all) - 200 : 0; i < length(all); i++) push(lines, errCut(errScrub(all[i]), 240));
-	return ok({ lines, version: c.version });
-};
+// 诊断日志：家长点「发送诊断信息」时小程序来取（入口现在隐藏）：和自动上传同一取法（doti.diag），
+// 只要一点守护自己标签的行，最近 200 行，去掉 MAC 和密码
+H.diag = (c) => ok({ lines: diagPick(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null')), version: c.version });
 
 // 孩子查看：连着孩子 WiFi 的手机不用登录，只能看自己连着的这个孩子网络（按请求来自哪个网段认，不看参数）。
 // 极简只给开放还是限速；详细再给还能用多久、今天用了多少和规则。不给密码、设备、上网记录、别的网络
@@ -599,4 +594,4 @@ function handle() {
 }
 
 try { handle(); }
-catch (e) { log('' + e); fail('INTERNAL'); }
+catch (e) { const ch = diagChain(e); log('' + e + (ch != '' ? '｜调用链：' + ch : '')); fail('INTERNAL'); }

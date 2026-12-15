@@ -1,6 +1,6 @@
 #!/bin/sh
 # 补装自检发现缺的组件（管控程序按自检结果在后台调，什么时候补、补几次由管控程序定）：
-#   mqtt  门铃组件 mosquitto-client-nossl（远程命令即时送达）
+#   mqtt  门铃组件 mosquitto-client-nossl（远程命令即时送达；装不上时有系统自带的 nc 就用主程序自带的客户端兜底，不算失败）
 #   web   网页服务 uhttpd（小程序和后台都靠它）：没装就装；装着就补上一点守护的两个实例、重启
 #   usign 在线升级验签组件 usign（升级程序靠它确认升级信息是官方发的）
 #   udp   电脑版微信的 UDP 通道组件：交给 socket-fix
@@ -60,6 +60,8 @@ has() {
 	*) return 1 ;;
 	esac
 }
+# 门铃组件装不上时的兜底：系统自带的 nc
+nc_has() { [ -x "$R/usr/bin/nc" ] || [ -x "$R/bin/nc" ]; }
 pkg() { case "$1" in mqtt) echo mosquitto-client-nossl ;; web) echo uhttpd ;; usign) echo usign ;; esac; }
 
 # 软件源连不连得上（任意一个镜像或官方源能打开就算）
@@ -205,11 +207,12 @@ for k in "$@"; do
 	else
 		er=$(lastline "$out")
 		log "补装 $(pkg "$k") 没成功：$er"
-		add "$k" "{\"ok\":false,\"er\":\"$er\"}"
+		if [ "$k" = mqtt ] && nc_has; then log "门铃先用系统自带的 nc 连"; add mqtt '{"ok":true,"nc":1}'
+		else add "$k" "{\"ok\":false,\"er\":\"$er\"}"; fi
 	fi
 done
 # 可选组件都齐了：安装记录里补上 t2（只补一次；只认装好了的记录）
-if [ -n "$NOTE" ] && [ -f "$NOTE" ] && has mqtt && has usign && has udp && grep -q '"st":"ok"' "$NOTE" && ! grep -q '"t2"' "$NOTE"; then
+if [ -n "$NOTE" ] && [ -f "$NOTE" ] && { has mqtt || nc_has; } && has usign && has udp && grep -q '"st":"ok"' "$NOTE" && ! grep -q '"t2"' "$NOTE"; then
 	a=$(sed -n 's/.*"at":\([0-9]*\).*/\1/p' "$NOTE"); d=$(sed -n 's/.*"dur":\([0-9]*\).*/\1/p' "$NOTE"); u=$(sed -n 's/.*"up":\([0-9]*\).*/\1/p' "$NOTE")
 	if [ -n "$a" ] && [ -n "$d" ]; then
 		# 装好时记了开机秒数、还是同一次开机：按开机秒数算（刚刷完机还没对时，时钟会跳）；否则按时钟

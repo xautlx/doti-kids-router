@@ -24,12 +24,13 @@ export function settle(targets, opts) {
 	if (!length(targets)) return { ok: true };
 	if (o.reload !== false && run([o.ubus || 'ubus', '-t', '5', 'call', 'network', 'reload']) != 0) return { ok: false, stage: 'reload' };
 	// 所有口共用一个确认窗口，批量还口不会按口数累计等待。
+	// 等待用整数秒：部分 BusyBox 编译不带小数 sleep（sleep 0.5 报 invalid number），小数等待会变成零等待
 	const exists = o.exists || (p => !!fs.stat(p));
 	let missing = [];
-	for (let i = 0; i <= 6; i++) {
+	for (let i = 0; i <= 3; i++) {
 		missing = filter(targets, t => !exists(root + '/' + t.bridge + '/brif/' + t.name));
 		if (!length(missing)) break;
-		if (i < 6) run([sl, '0.5']);
+		if (i < 3) run([sl, '1']);
 	}
 	if (length(missing)) return { ok: false, stage: 'member', port: missing[0].name };
 	const blink = [];

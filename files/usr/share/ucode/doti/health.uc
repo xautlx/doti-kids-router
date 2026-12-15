@@ -38,7 +38,8 @@ export function updOld(v) {
 
 export function check(o) {
 	const bad = [], opt = [];
-	if (!o.stat('/usr/bin/mosquitto_sub')) push(bad, 'mqtt');            // 门铃组件（远程命令即时送达）
+	// 门铃（远程命令即时送达）：默认用门铃组件 mosquitto_sub；它装不上、系统有 nc 时主程序用自带客户端兜底，也不算缺
+	if (!o.stat('/usr/bin/nc') && !o.stat('/bin/nc') && !o.stat('/usr/bin/mosquitto_sub')) push(bad, 'mqtt');
 	// 验签组件：升级程序 2.2.0 起自带验签，没有 usign 只是慢，算可选；更老的升级程序没有它就升级不了，算缺项
 	if (!o.stat('/usr/bin/usign')) push(updOld(o.updVer) ? bad : opt, 'usign');
 	if (!webOk(o.sh(o.ubus + " -t 3 call service list '{\"name\":\"uhttpd\"}' 2>/dev/null"))) push(bad, 'web');
@@ -47,7 +48,9 @@ export function check(o) {
 	if ((o.adminWant ?? 0) > 0 && (o.adminUp ?? 0) == 0) push(bad, 'admin');   // 家长 WiFi 配了但一个都没起来
 	if ((o.kidsUp ?? 0) < (o.kidsWant ?? 0)) push(bad, 'kids');               // 开着的孩子网络没全起来
 	if (!o.stat('/usr/lib/ucode/socket.so') && !(o.stat('/usr/lib/lua/nixio.so') && o.stat('/usr/bin/lua'))) push(opt, 'udp');   // 电脑版微信用的 UDP 通道组件
-	return { bad: sort(bad), opt: sort(opt) };
+	const r = { bad: sort(bad), opt: sort(opt) };
+	if (o.bellMode == 'sub' || o.bellMode == 'nc') r.bell = o.bellMode;   // 门铃这次走的哪条路：门铃组件 sub / 自带 nc 兜底（看兜底用了多少台）
+	return r;
 };
 
 // ---------- 补装：自检发现缺的组件，后台自动补装（dep-fix） ----------

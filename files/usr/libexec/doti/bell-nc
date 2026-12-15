@@ -1,0 +1,32 @@
+#!/bin/sh
+# 门铃连接：用系统自带的 nc 连门铃服务器，主程序（doti bell）读标准输出解析回包。不用另装门铃组件。
+# 用法：bell-nc <主机> <端口> <连接+订阅报文（printf 八进制转义）> <活着标记文件> <进程号文件> [心跳间隔秒数]
+# - 先发连接 + 订阅，之后每隔一段发一次心跳；服务器的回包原样写到标准输出
+# - 主程序每收到一个回包就写一次活着标记；这边每次发心跳前看一眼：上一次发完到现在一个回包都没有，就当连接断了（网络中途断开 nc 自己发现不了），
+#   结束 nc 退出，主程序过一会儿重连
+# - nc 退出（服务器断开、连不上）这边也跟着退出；进程号写进进程号文件，主程序重启时按它清掉上一轮留下的连接（同一个客户端 ID 两个连接会互相顶下线）
+H=$1 P=$2 HELLO=$3 ALIVE=$4 PIDF=$5 GAP=${6:-60} TICK=${DOTI_BELL_TICK:-5}
+F="/tmp/doti-bell.$$.fifo"
+NC=""
+end() { [ -n "$NC" ] && kill "$NC" 2>/dev/null; rm -f "$F" "$PIDF"; }
+trap 'end; exit 0' INT TERM HUP
+trap end EXIT
+trap '' PIPE
+rm -f "$F" "$ALIVE"
+mkfifo "$F" || exit 1
+"${DOTI_NC:-nc}" "$H" "$P" < "$F" 2>/dev/null &
+NC=$!
+echo "$$ $NC" > "$PIDF"
+exec 3> "$F"
+printf "$HELLO" >&3 || exit 0
+t=0
+while kill -0 "$NC" 2>/dev/null; do
+	sleep "$TICK"
+	t=$((t + TICK))
+	[ "$t" -lt "$GAP" ] && continue
+	t=0
+	[ -e "$ALIVE" ] || break
+	rm -f "$ALIVE"
+	printf '\300\000' >&3 || break
+done
+exit 0

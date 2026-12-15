@@ -49,6 +49,9 @@ start_service() {
 }
 
 stop_service() {
-	killall mosquitto_sub 2>/dev/null   # 门铃的订阅进程（procd 只停 doti bell 本身）
+	# 门铃的连接进程（procd 只停 doti bell 本身）：门铃组件 mosquitto_sub，或者自带客户端的 bell-nc 和它起的 nc
+	killall mosquitto_sub 2>/dev/null
+	[ -f /tmp/doti/bell-nc.pid ] && kill $(cat /tmp/doti/bell-nc.pid) 2>/dev/null
+	killall bell-nc 2>/dev/null
 	"$PROG" stop
 }

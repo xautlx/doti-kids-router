@@ -60,6 +60,7 @@ fi
 exit 0
 """
 # 2.3.7 起主程序不再依赖门铃组件：从老版本升级时，包管理器会把当初作为依赖装上的门铃组件当成没用的卸掉（12-09 K2P 实测）。
+# 门铃默认用门铃组件（装不上时主程序用系统自带的 nc 兜底）。
 # 装完 10 秒后看一眼，没有就在后台补装（dep-fix 会等包管理器的锁）；一键安装脚本还在跑时交给它收尾补装
 BELL_KEEP = """( sleep 10; [ -x /usr/bin/mosquitto_sub ] || [ -d /tmp/doti-install ] || /usr/libexec/doti/dep-fix --out /tmp/doti/depfix-done.json --note /etc/doti/install.json mqtt ) </dev/null >/dev/null 2>&1 &
 """

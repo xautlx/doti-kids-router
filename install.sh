@@ -275,6 +275,7 @@ udp_ok() { [ -f "${DOTI_SYSROOT:-}/usr/lib/ucode/socket.so" ] || { [ -f "${DOTI_
 # 验签组件 usign（没有它升级程序用自带的验签）、电脑版微信的 UDP 通道组件。补装结果主程序会读走，补不上由运行自检接着定时补
 bg_fix() {
 	l=""; nm=""
+	# 门铃组件照常补装；装不上时有系统自带的 nc，主程序用自带的客户端兜底
 	[ -x "${DOTI_MQTT_BIN:-/usr/bin/mosquitto_sub}" ] || { l="$l mqtt"; nm="${nm}、门铃组件"; }
 	[ -x "${DOTI_USIGN_BIN:-/usr/bin/usign}" ] || { l="$l usign"; nm="${nm}、验签组件"; }
 	udp_ok || { l="$l udp"; nm="${nm}、电脑版微信通道组件"; }

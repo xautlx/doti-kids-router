@@ -26,8 +26,10 @@ import { plan as restorePlan } from 'doti.restore';
 import { settle as portSettle, supported as portSupported } from 'doti.portmove';
 import { giveBack as portGiveBack, layout as portLayout, physical as portPhysical, linked } from 'doti.port';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
+import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, pick as diagPick } from 'doti.diag';
+import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.4.1';
+const VERSION = '2.4.2';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -50,6 +52,7 @@ const cfg = {
 	updDir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
 	updFix: getenv('DOTI_UPD_FIX') || '/usr/libexec/doti/updater-fix',
 	depFix: getenv('DOTI_DEP_FIX') || '/usr/libexec/doti/dep-fix',
+	bellNc: getenv('DOTI_BELL_NC') || '/usr/libexec/doti/bell-nc',
 	depLock: getenv('DOTI_DEPFIX_LOCK') || '/tmp/doti-dep-fix.pid',
 	updInitd: getenv('DOTI_UPD_INITD') || '/etc/init.d/doti-updater',
 	date: getenv('DOTI_DATE') || 'date',
@@ -93,10 +96,13 @@ function errKlines() {
 	for (let l in split(out ?? '', '\n')) { const at = logTime(l); if (at != null && at >= t - 1800 && at <= t + 60) push(ls, l); }
 	return ls;
 }
-function errNote(typ, msg, pre, withK) {
+// e：接住的异常（有的话）——日志和现场再带一行调用链（函数@文件:行），计数和说明不变
+function errNote(typ, msg, pre, withK, e) {
 	const lines = [];
 	for (let l in (type(pre) == 'array' ? pre : logRing)) push(lines, l);
 	log(msg);
+	const ch = errChain(e);
+	if (ch != '') { log('调用链：' + ch); push(lines, msg); push(lines, '调用链：' + ch); }
 	try {
 		const extra = () => ({ sys: errSys(), klines: withK ? errKlines() : null });
 		const r = errsNote(readJson(tmp('errors.json'), null), typ, msg, now(), VERSION, lines, extra);
@@ -711,6 +717,20 @@ const remoteOn = ACC.remoteOn, remoteFlag = ACC.remoteFlag, memberDrop = ACC.mem
 function memberSet(id, cred, opt) { if (cred) ACC.memberSet(id, cred, opt); }
 // 门铃只在服务期内连（远程管理总开关开着、本地服务期凭证没到期）；服务期外不连，账号类动作靠每日报到、开机报到和孩子查看页的刷新
 function bellWant() { return remoteOn() && (ACC.memberUntil() ?? 0) > now(); }
+// 门铃怎么连：默认用门铃组件 mosquitto_sub；它没装上（个别固件的软件源装不了）才用系统自带的 nc 兜底（自己拼 MQTT 报文，见 doti.mqtt、bell-nc）
+function ncHas() { return exists(cfg.sys + '/usr/bin/nc') || exists(cfg.sys + '/bin/nc'); }
+function subHas() { return exists(cfg.sys + '/usr/bin/mosquitto_sub'); }
+function bellCanSub() { return subHas() || ncHas(); }
+// 结束门铃的连接进程：bell-nc 和它起的 nc（按进程号文件，先核对确实是它们），或者 mosquitto_sub
+function bellKill() {
+	if (getenv('DOTI_MQTT_SUB')) return;
+	system('killall mosquitto_sub 2>/dev/null');
+	for (let x in split(trim(fs.readfile(tmp('bell-nc.pid')) ?? ''), ' ')) {
+		const cmd = fs.readfile('/proc/' + x + '/cmdline') ?? '';
+		if (match(x, /^[0-9]+$/) && (index(cmd, 'bell-nc') >= 0 || match(cmd, /^(\/usr\/bin\/|\/bin\/)?nc/))) system('kill ' + x + ' 2>/dev/null');
+	}
+	fs.unlink(tmp('bell-nc.pid'));
+}
 function backupUpload(id, c) {
 	const ps = c.parents?.parents ?? [];
 	if (!length(ps)) return;
@@ -973,7 +993,8 @@ function hcSafe(id, c) {
 			if (length(filter(fs2, f => up[f.sec]))) ku++;
 		}
 		let h = hcCheck({ stat: p => !!fs.stat(cfg.sys + p), sh, ubus: cfg.ubus, nft: cfg.nft, wdrv: envCache?.wdrv ?? '',
-			adminWant: length(pa), adminUp: length(filter(pa, f => up[f.sec])), kidsWant: kw, kidsUp: ku, updVer: updaterVersion() });
+			adminWant: length(pa), adminUp: length(filter(pa, f => up[f.sec])), kidsWant: kw, kidsUp: ku, updVer: updaterVersion(),
+			bellMode: trim(fs.readfile(tmp('bell.mode')) ?? '') });
 		// 后台正在补装（一键安装刚装完、或上一轮自检排的）：补装中的项不算缺
 		const lp = trim(fs.readfile(cfg.depLock) ?? '');
 		if (lp != '' && exists('/proc/' + lp)) h = fixing(h, fs.readfile(replace(cfg.depLock, /\.pid$/, '') + '.items'));
@@ -1039,6 +1060,30 @@ function reportStep(id, c) {
 	if (m - reportAt < REPORT_GAP && !(errDirty && m - reportAt >= 30) && !(hcCache == null && m - hcStart >= HC_WAIT)) return;
 	reportAt = m; errDirty = false;
 	try { writeJson(tmp('report.json'), reportBuild(id, c)); } catch (e) { log('数据包没写上：' + e); }
+}
+// 运行日志自动上传（doti.diag）：装完 / 升级后第一次自检、自检出现新的缺项、绑定成功 2 分钟后，传一份一点守护自己的日志（清理过）。
+// 每 10 秒看一次；状态记在 /etc/doti/diagup.json（只在种类状态、计数变了时写）；失败只记日志
+let diagNext = 0, diagBoundAt = null;
+const diagTries = {};
+function diagStep(id) {
+	const m = mono();
+	if (m < diagNext || !id.registered) return;
+	diagNext = m + 10;
+	const b = bound();
+	diagBoundAt = b ? (diagBoundAt ?? m) : null;
+	const o = { ver: VERSION, t: now(), m, hc: hcCache, bound: b, boundAt: diagBoundAt, tries: diagTries };
+	const st0 = readJson(etc('diagup.json'), null), r0 = diagDue(st0, o);
+	let st = r0[0];
+	const trig = r0[1];
+	if (trig) {
+		const body = diagFit({ trig, ver: VERSION, hc: { bad: hcCache?.bad ?? [], opt: hcCache?.opt ?? [] }, sys: errSys(),
+			lines: diagPick(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null')) });
+		const r = call(id, 'diag', body), okd = !!r?.ok;
+		if (!okd) log('运行日志没传上（' + (r?.error ?? '没连上云端') + '），' + ((diagTries[trig]?.n ?? 0) < 2 ? '10 分钟后再试' : '这次不传了'));
+		st = diagDone(st, o, trig, okd, r);
+		if (okd) log('运行日志已上传（' + trig + '，' + length(body.lines) + ' 行）');
+	}
+	if (sprintf('%J', st) != sprintf('%J', st0)) writeJson(etc('diagup.json'), st);
 }
 // 升级程序没在报到时主程序自己报（每天一次）：带同一个数据包
 function checkin(id, c) {
@@ -1148,7 +1193,7 @@ function remoteStep(id, c) {
 	const svc = remoteOn() && memberOn(c);
 	if (svc !== rm.svc) {
 		// 服务期到了：门铃断开，doti bell 之后不再连；续上了它 30 秒内自己连上
-		if (rm.svc === true && !svc && !getenv('DOTI_MQTT_SUB')) system('killall mosquitto_sub 2>/dev/null');
+		if (rm.svc === true && !svc) bellKill();
 		rm.svc = svc;
 	}
 	if (!svc) {
@@ -1296,7 +1341,7 @@ function jobStart(k, args) {
 }
 function compHas(k) {
 	const s = cfg.sys;
-	if (k == 'mqtt') return exists(s + '/usr/bin/mosquitto_sub');
+	if (k == 'mqtt') return bellCanSub();
 	if (k == 'web') return exists(s + '/usr/sbin/uhttpd');
 	if (k == 'usign') return exists(s + '/usr/bin/usign');
 	return exists(s + '/usr/lib/ucode/socket.so') || (exists(s + '/usr/lib/lua/nixio.so') && exists(s + '/usr/bin/lua'));
@@ -1486,7 +1531,7 @@ function run() {
 	// 每一步出错都只记下、不让整个程序退出（原来出异常就整个退出，靠 procd 拉起，一小时内超过 5 次就不再拉）；
 	// 卡住了由升级程序的看门狗放开网络、重启
 	// DOTI_FAIL_STEP 是测试开关：让这一步故意出异常，验证别的步骤和管控照常
-	const guard = (name, fn) => { try { if (getenv('DOTI_FAIL_STEP') == name) die('DOTI_FAIL_STEP ' + name); return fn(); } catch (e) { errNote('loop', name + '：' + e); return null; } };
+	const guard = (name, fn) => { try { if (getenv('DOTI_FAIL_STEP') == name) die('DOTI_FAIL_STEP ' + name); return fn(); } catch (e) { errNote('loop', name + '：' + e, null, false, e); return null; } };
 	while (!exists(tmp('off'))) {
 		const m = mono(), g = gen();
 		if (g != seen) {
@@ -1500,12 +1545,13 @@ function run() {
 		else if (m >= nextTick) { guard('tick', () => tick(id, c)); nextTick = m + TICK; }
 		// 云端这一步出任何错都不影响管控（同样的错 10 分钟只记一次日志），下一圈照常再试
 		try { cloudStep(id, c); }
-		catch (e) { const s = '' + e; if (s != cloudErr || m - cloudErrAt >= 600) { cloudErr = s; cloudErrAt = m; errNote('cloud', '云端这一步出错：' + s); } }
+		catch (e) { const s = '' + e; if (s != cloudErr || m - cloudErrAt >= 600) { cloudErr = s; cloudErrAt = m; errNote('cloud', '云端这一步出错：' + s, null, false, e); } }
 		guard('base', () => baseApply(c));   // 不限速地址变了马上生效（规则没变时 baseApply 什么都不做）
 		guard('claim', () => claimStep(id));
 		guard('root', () => rootStep(id));
 		if (guard('remote', () => remoteStep(id, c))) { seen = -1; nextTick = 0; }
 		guard('report', () => reportStep(id, c));
+		guard('diag', () => diagStep(id));
 		if (m >= nextRrm || (rrmAt && m >= rrmAt)) { rrmAt = 0; nextRrm = m + (rrmSync() ? REAPPLY : 60); }
 		if (getenv('DOTI_ONCE')) break;
 		if (vclock != null) { vclock++; if (--loops <= 0) break; continue; }
@@ -1525,22 +1571,50 @@ function bellHost() {
 	const e = getenv('DOTI_BELL_HOST') || trim(fs.readfile('/usr/share/doti/bell') ?? '');
 	return e || cloudHost();
 }
+// 自带客户端连一次门铃：bell-nc 负责收发和心跳，这里逐个解析服务器的回包。连接断开（或被拒）就返回
+function bellNcRun(host, topic, cid) {
+	const alive = tmp('bell.alive');
+	const p = fs.popen(sprintf("%s '%s' 1883 '%s' %s %s 2>/dev/null", shq(cfg.bellNc), host, mqttEsc(mqttConnect(cid, 120) + mqttSubscribe(1, topic)),
+		shq(alive), shq(tmp('bell-nc.pid'))), 'r');
+	if (!p) return;
+	for (;;) {
+		const k = mqttRead(n => p.read(n));
+		if (!k) break;
+		writeText(alive, '1');
+		if (k.type == CONNACK && connRc(k) != 0) { log('门铃：服务器拒绝连接（' + connRc(k) + '）'); break; }
+		if (subFailed(k)) { log('门铃：订阅被拒'); break; }
+		if (k.type == PUBLISH) writeText(tmp('bell.now'), '1');
+	}
+	// 被拒时 nc 还连着：先结束它再关管道，不然要等它自己断
+	bellKill();
+	p.close();
+	fs.unlink(alive);
+}
 function bell() {
 	ensureDirs();
-	// procd 重启门铃只杀这个进程，popen 起的 mosquitto_sub 会留下来；同一个客户端 ID 两个连接会互相顶下线，先清掉
-	if (!getenv('DOTI_MQTT_SUB')) system('killall mosquitto_sub 2>/dev/null');
+	// procd 重启门铃只杀这个进程，上一轮的连接进程会留下来；同一个客户端 ID 两个连接会互相顶下线，先清掉
+	bellKill();
 	let quick = 0;   // 连续几次连上不到 1 分钟就断（主程序升级、重启时会断一次，不算；连着两次才记错误）
 	for (;;) {
 		const id = identity(), host = bellHost();
-		const sub = getenv('DOTI_MQTT_SUB');
-		// 门铃组件没装上：不去连（不记「门铃连不上」），自检会发现并在后台补装，装上后 30 秒内自己连上
-		if (id?.registered && id?.key && host && bellWant() && (sub || exists(cfg.sys + '/usr/bin/mosquitto_sub'))) {
+		const sub = getenv('DOTI_MQTT_SUB') || (subHas() ? cfg.sys + '/usr/bin/mosquitto_sub' : null), nc = !sub && ncHas();
+		// 这次走哪条路记下来，自检随报到带上（看兜底用了多少台）
+		writeText(tmp('bell.mode'), sub ? 'sub' : nc ? 'nc' : '');
+		// 门铃连不了（没有 nc、也没装门铃组件）：不去连（不记「门铃连不上」），自检会发现并在后台补装，装上后 30 秒内自己连上
+		if (id?.registered && id?.key && host && bellWant() && (sub || nc)) {
 			const topic = 'doti/n/' + substr(hmacSha256(id.key, 'doti1|bell'), 0, 16);
-			const p = fs.popen(sprintf("%s -h '%s' -p 1883 -t '%s' -k 120 -q 0 -i 'doti-%s' 2>/dev/null", sub || 'mosquitto_sub', host, topic, id.id), 'r');
-			if (p) {
-				const t0 = mono();
-				for (let l = p.read('line'); l != null && l != ''; l = p.read('line')) writeText(tmp('bell.now'), '1');
-				p.close();
+			const t0 = mono();
+			let ran = true;
+			if (nc) bellNcRun(host, topic, 'doti-' + id.id);
+			else {
+				const p = fs.popen(sprintf("%s -h '%s' -p 1883 -t '%s' -k 120 -q 0 -i 'doti-%s' 2>/dev/null", sub, host, topic, id.id), 'r');
+				if (p) {
+					for (let l = p.read('line'); l != null && l != ''; l = p.read('line')) writeText(tmp('bell.now'), '1');
+					p.close();
+				}
+				else ran = false;
+			}
+			if (ran) {
 				if (mono() - t0 >= 60) quick = 0;
 				else if (++quick >= 2 && bellWant()) errNote('bell', '门铃连不上（' + host + '），30 秒后重连');
 			}
