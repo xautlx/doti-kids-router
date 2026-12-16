@@ -29,7 +29,7 @@ import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.e
 import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, pick as diagPick } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.4.2';
+const VERSION = '2.4.3';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
