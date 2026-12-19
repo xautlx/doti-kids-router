@@ -44,7 +44,7 @@ Kid side: joining, network open, network resting, asking a parent for time
 ## Quick start
 
 1. **Flash official OpenWrt 22.03 or later** (24.10 recommended for a fresh flash).
-2. **SSH into the router and run one command** (it detects the system, downloads the matching package, verifies and installs it — 30–50 seconds):
+2. **SSH into the router and run one command** (it detects the system, downloads the matching package, verifies and installs it — about 20 seconds on most routers):
 
    ```sh
    cd /tmp && wget -O install.sh https://gitee.com/xautlx/doti-kids-router/raw/main/install.sh && sh install.sh
@@ -75,6 +75,7 @@ Too loose and they get hooked; too strict and it hurts the relationship. Doti ta
 
 Also:
 
+- 🔌 **Wired devices too**: assign one of the router's LAN ports to a kid's network, and TV boxes and other cabled devices follow the same rules — slowed, blocked and clocked together with the kid's Wi-Fi; cable-only networks without a kid Wi-Fi can be managed as well.
 - 🌙 **Fixed periods**: bedtime, meals and online classes get their own schedule — always slow or always open.
 - ⏱ **Daily limit**: once the day's total is used up, no new rounds start.
 - 🚫 **Site blocking**: adult, gambling and scam sites are always blocked; games, short videos and streaming can be blocked per kid, plus your own list.
@@ -110,8 +111,9 @@ The durations above are only examples — parents set their own.
 ## What installing changes on your router
 
 - Up to 3 kid networks (separate subnets, `10.10.1–3.0/24` by default and moved automatically if that clashes with your upstream network; separate firewall zones; Wi-Fi `DOTI-<code>-01`–`03`) plus the parents' Wi-Fi `DOTI-<code>-ADMIN`; your existing Wi-Fi and LAN are left alone.
+- Optionally, one of the router's LAN ports can be assigned to a kid's network so cabled devices like TV boxes follow its rules: bind or rebind in the mini program (remote can only look), and the LuCI page shows which ports belong to which network. The "enable network" switch is a master switch — off cuts the network with bindings kept, on restores it.
 - A timezone still set to UTC becomes Asia/Shanghai; flow offloading is turned off if enabled (otherwise limits and counters don't apply).
-- On uninstall (bottom of LuCI “Services → Doti”, or `opkg remove doti-kids-router doti-kids-router-updater` / `apk del …`), the WiFi, subnets, firewall and web-server settings added above are removed; the original WiFi that became the parents’ WiFi gets its old name back with no password (as before install); the root password is cleared if Doti set it. Time zone and flow offloading are left as they are.
+- On uninstall (bottom of LuCI “Services → Doti”, or `opkg remove doti-kids-router doti-kids-router-updater` / `apk del …`), the WiFi, subnets, firewall and web-server settings added above are removed; LAN ports assigned to kid networks are handed back to your original network; the original WiFi that became the parents’ WiFi gets its old name back with no password (as before install); the root password is cleared if Doti set it. Time zone and flow offloading are left as they are.
 - Missing dependencies are installed, trying mirrors in China first (the fastest one is picked) and fetching only the feeds that are needed; your package feed configuration isn't changed. Once the required ones (such as `uhttpd`) are in, you can pair right away; the doorbell client `mosquitto-client-nossl`, `usign` and the UDP channel for PC WeChat are installed in the background afterwards.
 - If root has no password, it's set to the parents' Wi-Fi password after pairing; a password you set yourself is kept.
 - Before pairing, while the password-free parents' Wi-Fi is open (30 minutes), a root account with no password temporarily gets the default password `Passwd4Doti` (so whoever joins that Wi-Fi can't walk into LuCI / SSH); once the parents' Wi-Fi closes, it's blank again. A password you set with `passwd` in the meantime is left alone.
@@ -120,6 +122,7 @@ The durations above are only examples — parents set their own.
 
 - **Pure script, any architecture**: the daemon is written in ucode, which ships with OpenWrt — no compiled binaries, so it runs on any CPU and is light enough for older routers.
 - **Slow down, never cut off**: each kid's Wi-Fi is its own network; the daemon rotates open and slow periods by the rules, limiting bandwidth with nftables and capping the UDP packet rate games rely on — the connection stays up, so messages and lookups keep working.
+- **One rulebook for wired and wireless**: LAN ports assigned to a kid network follow the same rules; if pushing rules fails, the network is opened automatically instead of leaving anyone offline, and the rules are applied again once things recover.
 - **Timed per kid, not per device**: the phone and tablet on one kid's Wi-Fi share the same clock, so switching devices doesn't help; time counts only while traffic actually flows, measured against each device's learned background noise.
 - **DNS blocking that sticks**: a dnsmasq per kid network; every port-53 query from a kid network is redirected to it, so changing the DNS by hand doesn't help; common encrypted DNS (DoT, DoH) can optionally be blocked.
 - **Home LAN left alone by default**: printers and the NAS don't count toward time and aren't slowed; households with a side router or proxy can include the LAN too.
