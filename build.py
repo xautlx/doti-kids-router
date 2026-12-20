@@ -93,6 +93,7 @@ if [ "$1" != upgrade ] && [ -x /usr/sbin/doti ]; then
 		exit 1
 	fi
 fi
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
 exit 0
 """
 

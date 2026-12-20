@@ -16,15 +16,16 @@ export function envelope(hmac, id, op, ts, body) {
 	return { op, id: id.id, ts, body: b, sig: hmac(id.key, 'doti1|req|' + op + '|' + ts + '|' + b) };
 };
 
-export function post(hmac, id, op, ts, body, dir) {
+export function post(hmac, id, op, ts, body, dir, timeout) {
 	const us = urls();
+	timeout = type(timeout) == 'int' && timeout > 0 ? timeout : 10;
 	if (!length(us)) return null;
 	const f = dir + '/req-' + op + '.json';
 	fs.writefile(f, sprintf('%J', envelope(hmac, id, op, ts, body)));
 	fs.chmod(f, 0600);
 	let r = null;
 	for (let u in us) {
-		const p = fs.popen(sprintf("%s -q -T 10 -O - --post-file='%s' '%s' 2>/dev/null", getenv('DOTI_FETCH') || 'uclient-fetch', f, u), 'r');
+		const p = fs.popen(sprintf("%s -q -T %d -O - --post-file='%s' '%s' 2>/dev/null", getenv('DOTI_FETCH') || 'uclient-fetch', timeout, f, u), 'r');
 		const out = p ? p.read('all') : null;
 		if (p) p.close();
 		try { r = json(out ?? ''); } catch (e) { r = null; }

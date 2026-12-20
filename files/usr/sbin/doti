@@ -29,7 +29,7 @@ import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.e
 import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, pick as diagPick } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.4.3';
+const VERSION = '2.4.4';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -998,7 +998,8 @@ function hcSafe(id, c) {
 		// 后台正在补装（一键安装刚装完、或上一轮自检排的）：补装中的项不算缺
 		const lp = trim(fs.readfile(cfg.depLock) ?? '');
 		if (lp != '' && exists('/proc/' + lp)) h = fixing(h, fs.readfile(replace(cfg.depLock, /\.pid$/, '') + '.items'));
-		try { writeJson(tmp('health.json'), { ...h, at: now(), wdrv: envCache?.wdrv ?? '' }); } catch (e) {}
+		h = { ...h, at: now(), version: VERSION };
+		try { writeJson(tmp('health.json'), { ...h, wdrv: envCache?.wdrv ?? '' }); } catch (e) {}
 		return h;
 	} catch (e) {
 		log('运行自检出错，这次不带：' + e);
@@ -1076,7 +1077,7 @@ function diagStep(id) {
 	let st = r0[0];
 	const trig = r0[1];
 	if (trig) {
-		const body = diagFit({ trig, ver: VERSION, hc: { bad: hcCache?.bad ?? [], opt: hcCache?.opt ?? [] }, sys: errSys(),
+		const body = diagFit({ trig, ver: VERSION, ...(hcCache ? { hc: hcCache } : {}), sys: errSys(),
 			lines: diagPick(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null')) });
 		const r = call(id, 'diag', body), okd = !!r?.ok;
 		if (!okd) log('运行日志没传上（' + (r?.error ?? '没连上云端') + '），' + ((diagTries[trig]?.n ?? 0) < 2 ? '10 分钟后再试' : '这次不传了'));
@@ -1409,22 +1410,41 @@ function reinstallLog() {
 	return out;
 }
 
-// 卸载：先记下原因（卸载脚本里的 bye 带上报给云端），再在后台卸掉主程序和升级程序。
-// 卸载脚本（prerm）会撤掉一点守护加的设置（restore）。args：原因代码（逗号分开）、补充的话（最多 200 字）
-function uninstall(why, note) {
+// 来源只描述调用入口，不作为安全审计凭据。
+function byeSource(source) { return index([ 'luci', 'cli', 'package-manager', 'unknown' ], source) >= 0 ? source : 'unknown'; }
+function reportBye(phase, b) {
+	const id = readJson(etc('identity.json'), null);
+	if (!id?.registered || !id?.key || !id?.id) return;
+	const body = { phase, source: b.source, why: b.why ?? [], note: b.note ?? '' };
+	let r;
+	try { r = cloudPost(hmacSha256, id, 'uninstall', now(), body, '/tmp', 2); } catch (e) {}
+	log(r?.ok ? '卸载：已告诉云端（' + phase + '）' : '卸载：没连上云端，照样卸载');
+}
+// 反馈随后台任务传递，忙碌时不覆盖正在进行的卸载信息，也不在界面请求中等待网络。
+function uninstall(why, note, source) {
 	const w = [];
 	for (let x in split(why ?? '', ',')) if (index(BYE_WHY, x) >= 0 && index(w, x) < 0) push(w, x);
-	note = cleanText(note ?? '', 200);
-	writeJson(etc('bye.json'), { why: w, note, at: now() });
+	const b = { why: w, note: cleanText(note ?? '', 200), source: byeSource(source ?? 'cli') };
 	const pm = cfg.pm || (exists('/bin/opkg') ? 'opkg' : 'apk');
 	const cmd = pm == 'opkg' ? 'opkg remove doti-kids-router doti-kids-router-updater' : 'apk del doti-kids-router doti-kids-router-updater';
-	return jobStart('uninstall', sprintf("uninstall-run %s", shq(cmd)));
+	return jobStart('uninstall', sprintf('uninstall-run %s %s', shq(cmd), shq(sprintf('%J', b))));
 }
-function uninstallRun(cmd) {
-	writeJson(tmp('uninstall.json'), { st: 'run', at: now(), pid: myPid() });
-	sleepS(1);
-	system(sprintf('%s > /tmp/doti-uninstall.log 2>&1 </dev/null', getenv('DOTI_UNINSTALL_CMD') || cmd));
-	return 0;
+function uninstallRun(cmd, feedback) {
+	const j = { st: 'run', at: now(), pid: myPid() || +trim(sh('echo $PPID')) };
+	writeJson(tmp('uninstall.json'), j);
+	let b = {};
+	try { b = json(feedback ?? '{}'); } catch (e) {}
+	if (type(b) != 'object') b = {};
+	b.source = byeSource(b.source); b.at = j.at; b.pid = j.pid;
+	writeJson(etc('bye.json'), b);
+	try {
+		reportBye('requested', b);
+		sleepS(1);
+		j.rc = system(sprintf('%s > /tmp/doti-uninstall.log 2>&1 </dev/null', getenv('DOTI_UNINSTALL_CMD') || cmd));
+	} catch (e) { j.rc = 1; }
+	fs.unlink(etc('bye.json'));
+	j.st = 'done'; j.end = now(); writeJson(tmp('uninstall.json'), j);
+	return j.rc == 0 ? 0 : 1;
 }
 
 // 卸载时还原（包的卸载脚本在不是升级时调）：撤掉一点守护加的网络、WiFi、防火墙、网页服务设置；
@@ -1636,15 +1656,13 @@ function stop() {
 // 卸载前尽力告诉云端一声（主程序包卸载脚本里调，限时几秒，失败不影响卸载）：
 // 已登记才发；升级程序正在装包（拿着它的锁）说明是升级不是卸载，不发
 function bye() {
-	const id = readJson(etc('identity.json'), null);
-	if (!id?.registered || !id?.key || !id?.id) return 0;
 	if (exists((getenv('DOTI_UPD_TMP') || '/tmp') + '/doti-updater.lock')) return 0;
-	// 在路由器后台点「卸载」时选的原因（uninstall 写的）：一起报上去，用过就删
 	const b = readJson(etc('bye.json'), null);
 	fs.unlink(etc('bye.json'));
-	const body = type(b) == 'object' && now() - (b.at ?? 0) < 3600 ? { why: b.why ?? [], note: b.note ?? '' } : {};
-	const r = cloudPost(hmacSha256, id, 'uninstall', now(), body, '/tmp');
-	log(r?.ok ? '卸载：已告诉云端' : '卸载：没连上云端，照样卸载');
+	// 仅继承本次仍在运行的卸载任务，失败残留、重启前记录和旧格式不归因给专用入口。
+	const age = now() - (b?.at ?? 0), j = readJson(tmp('uninstall.json'), null);
+	const fresh = type(b) == 'object' && age >= 0 && age < 3600 && j?.st == 'run' && j.pid == b.pid && j.at == b.at && b.pid > 0 && (exists('/proc/self') ? exists('/proc/' + b.pid) : system(sprintf('kill -0 %d 2>/dev/null', b.pid)) == 0);
+	reportBye('before-remove', fresh ? { source: byeSource(b.source), why: b.why, note: b.note } : { source: 'package-manager' });
 	return 0;
 }
 
@@ -1663,8 +1681,8 @@ else if (cmd == 'repair') exit(jobStart('repair', 'repair-run'));
 else if (cmd == 'repair-run') exit(repairRun());
 else if (cmd == 'reinstall') exit(jobStart('reinstall', 'reinstall-run'));
 else if (cmd == 'reinstall-run') exit(reinstallRun());
-else if (cmd == 'uninstall') exit(uninstall(ARGV[1], ARGV[2]));
-else if (cmd == 'uninstall-run') exit(uninstallRun(ARGV[1]));
+else if (cmd == 'uninstall') exit(uninstall(ARGV[1], ARGV[2], ARGV[3]));
+else if (cmd == 'uninstall-run') exit(uninstallRun(ARGV[1], ARGV[2]));
 else if (cmd == 'restore') exit(restore());
 else if (cmd == 'byeinfo') { print(sprintf('%J\n', byeInfo())); exit(0); }
 else { warn('用法：doti run | init | id | info | status | stop | bell | unbind | bye | reopen | repair | reinstall | uninstall [原因,…] [补充] | restore | byeinfo\n'); exit(2); }
