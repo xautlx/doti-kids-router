@@ -72,7 +72,7 @@ for i in 1 2 3; do
 		uci set dhcp.$n.start=100
 		uci set dhcp.$n.limit=150
 		uci set dhcp.$n.leasetime=12h
-		log "建孩子网络 $n（$ip）"
+		log "建孩子网络 ${n}（${ip}）"
 	fi
 	uci set firewall.${n}_zone=zone
 	uci set firewall.${n}_zone.name=$n
@@ -116,7 +116,7 @@ for i in 1 2 3; do
 				[ "$d" != "$s" ] && noenc $d && uci set wireless.$d.disabled=1
 			done
 		fi
-		log "建 WiFi DOTI-$CODE-0$i（$radio）"
+		log "建 WiFi DOTI-$CODE-0${i}（${radio}）"
 	done
 	NJSON="$NJSON{\"key\":\"k$i\",\"net\":\"$n\",\"dev\":\"$br\",\"ip\":\"$ip\"}"
 	[ $i -lt 3 ] && NJSON="$NJSON,"
@@ -131,7 +131,7 @@ if [ ! -f "$ETC/admin-wifi" ]; then
 	for d in $OPEN; do
 		o=$(uci -q get wireless.$d.ssid | sed 's/\\/\\\\/g; s/"/\\"/g')
 		ORIG="$ORIG${ORIG:+,}\"$d\":\"$o\""
-		uci set wireless.$d.ssid="$ASSID"; log "家长 WiFi $ASSID（原 WiFi 没密码，改名）"
+		uci set wireless.$d.ssid="$ASSID"; log "家长 WiFi ${ASSID}（原 WiFi 没密码，改名）"
 	done
 	[ -n "$ORIG" ] && printf '{%s}\n' "$ORIG" > "$ETC/orig-wifi.json"
 	for radio in $(radios); do
@@ -148,7 +148,7 @@ if [ ! -f "$ETC/admin-wifi" ]; then
 		uci set wireless.$s.ssid="$ASSID"
 		uci set wireless.$s.encryption=none
 		uci -q delete wireless.$s.disabled   # 卸载前 30 分钟到点关掉留下的 disabled=1：清掉配置重装时不清，家长 WiFi 就一直不出来
-		log "建家长 WiFi $ASSID（$radio）"
+		log "建家长 WiFi ${ASSID}（${radio}）"
 	done
 	touch "$ETC/admin-wifi"
 fi

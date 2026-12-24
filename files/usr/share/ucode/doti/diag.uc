@@ -1,9 +1,11 @@
 // 运行日志自动上传：装完 / 升级后第一次自检（install）、自检出现新的缺项（hc）、绑定成功 2 分钟后（bind）各传一份一点守护自己的日志，
-// 给开发排查安装和使用问题。装好 30 天内、升级后 7 天内才传；每天最多 3 次；云端回 stop 就这个版本不再传。
+// 给开发排查安装和使用问题。装好 30 天内、升级后 7 天内才传；每天最多 5 次（当天装、绑定、再升级或重新安装，各份都能传上）；云端回 stop 就这个版本不再传。
+// 不重复传（装完、绑定两份常常只隔几十秒，内容几乎一样）：记下上一份传成功的最后一行（diagup.json 的 last），
+// 下一份只传它后面的新行、标 inc；找不到这一行（重启过、日志被系统滚掉、隔得太久超过 200 行）就照旧传最近 200 行。
 // 另有：取日志（只要一点守护自己的标签）、清理（MAC、密码）、异常的调用链。都是纯函数，状态由调用方读写（/etc/doti/diagup.json）
 'use strict';
 
-export const LINES = 200, LINE_MAX = 240, BODY_MAX = 16384, PER_DAY = 3, TRIES = 3, RETRY = 600, BIND_WAIT = 120;
+export const LINES = 200, LINE_MAX = 240, BODY_MAX = 16384, PER_DAY = 5, TRIES = 3, RETRY = 600, BIND_WAIT = 120;
 export const WIN_NEW = 30 * 86400, WIN_UPG = 7 * 86400;
 export const TRIGS = ['install', 'bind', 'hc'];
 
@@ -11,11 +13,12 @@ export const TRIGS = ['install', 'bind', 'hc'];
 // 系统别的程序（dnsmasq、hostapd、内核、netifd）讲孩子网络 br-doti1 的行不要：可能带孩子设备的主机名
 export function own(l) { return !!match(l ?? '', / doti(-[a-z]+)?(\[[0-9]+\])?: /); };
 
-// 清理：MAC 全遮，key / password / token 之类的值去掉；IP、WiFi 名保留（基本都是一点守护按规则生成的，分析要用）
+// 清理：MAC 全遮，key / password / psk / token 之类的值去掉；IP、WiFi 名保留（基本都是一点守护按规则生成的，分析要用）。
+// 升级程序是单文件，抄了一份（scrub），两边要一样
 export function scrubLog(s) {
 	s = '' + (s ?? '');
 	s = replace(s, /[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}/g, 'xx:xx:xx:xx:xx:xx');
-	s = replace(s, /(key|password|passwd|pw|secret|token|sig)(["']?[ \t]*[=:][ \t]*)("[^"]*"|'[^']*'|[^ \t,;}]+)/gi, (m, k, sep) => k + sep + '***');
+	s = replace(s, /(key|password|passwd|psk|pw|secret|token|sig)(["']?[ \t]*[=:][ \t]*)("[^"]*"|'[^']*'|[^ \t,;}]+)/gi, (m, k, sep) => k + sep + '***');
 	return s;
 };
 
@@ -32,6 +35,19 @@ export function pick(text) {
 	const all = filter(split(text ?? '', '\n'), own), out = [];
 	for (let i = length(all) > LINES ? length(all) - LINES : 0; i < length(all); i++) push(out, cut(scrubLog(all[i]), LINE_MAX));
 	return out;
+};
+
+// 只要上一份之后的新行：lines 是 pick 的结果（已清理、截断，和上次存的 last 同一口径），从后往前找 last，
+// 找到了回 [它后面的行, true]（可能一行都没有），找不到回 [lines, false]
+export function newer(lines, last) {
+	if (type(last) != 'string' || last == '') return [lines, false];
+	for (let i = length(lines) - 1; i >= 0; i--) {
+		if (lines[i] != last) continue;
+		const out = [];   // 22.03 的 ucode 没有 slice
+		for (let j = i + 1; j < length(lines); j++) push(out, lines[j]);
+		return [out, true];
+	}
+	return [lines, false];
 };
 
 // 整包不超过 16KB：超了从最早的行开始丢
@@ -83,8 +99,9 @@ export function due(st, o) {
 	return [st, null];
 };
 
-// 记下这次的结果。ok：云端收下了（r 是回包，带云端时间 now、可能带 stop）；不 ok 时 tries 加一，3 次后这一次就算了（当成传过，不再试）
-export function done(st, o, trig, ok, r) {
+// 记下这次的结果。ok：云端收下了（r 是回包，带云端时间 now、可能带 stop）；不 ok 时 tries 加一，3 次后这一次就算了（当成传过，不再试）。
+// last：这份里最后一行（传成功才记，下一份从它后面接着传；这份一行都没有就不动）
+export function done(st, o, trig, ok, r, last) {
 	st = { ...(st ?? {}) };
 	const tr = o.tries[trig] ?? { n: 0, next: 0 };
 	if (!ok) {
@@ -93,7 +110,7 @@ export function done(st, o, trig, ok, r) {
 	}
 	delete o.tries[trig];
 	const t = type(r?.now) == 'int' ? r.now : o.t;
-	if (ok) { st.n = (st.n ?? 0) + 1; if (!st.since) st.since = t; }
+	if (ok) { st.n = (st.n ?? 0) + 1; if (!st.since) st.since = t; if (type(last) == 'string' && last != '') st.last = last; }
 	if (trig == 'install') { st.inst = o.ver; st.badKey = badKey(o.hc?.bad); if (ok) st.verAt = t; }   // 装完那份已带上当时的缺项
 	if (trig == 'bind') st.bound = true;
 	if (trig == 'hc') st.badKey = badKey(o.hc?.bad);

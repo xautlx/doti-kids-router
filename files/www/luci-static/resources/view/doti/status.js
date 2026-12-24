@@ -53,6 +53,8 @@ var CSS = [
 	'.dt-bye{margin-top:28px;text-align:right;font-size:12px}.dt-bye a{color:var(--dt-text);text-decoration:underline;cursor:pointer}',
 	'.dt-why label{display:block;line-height:2}.dt-why input{margin-right:6px}',
 	'.dt-note{width:100%;box-sizing:border-box;min-height:60px}',
+	// 绑定前的三句话：放在两步卡片上面，先把「要不要钱、为什么要小程序、不想用怎么办」说清楚
+	'.dt-ease{margin:2px 0 14px;padding:10px 14px;border-radius:10px;border:1px solid var(--dt-line);background:var(--dt-card);color:var(--dt-ink);line-height:1.9}.dt-ease b{color:var(--dt-brand)}',
 	// 页首主标题用门户主 logo（明 / 暗两份随包，跟主题切换；加载不了显示 alt 文字）
 	'.dt-logo{height:34px;display:block;margin:2px 0 10px}',
 	// 高级管理：默认收起，点开才显示维护操作；有活在跑或卸载中自动展开
@@ -106,7 +108,7 @@ function good(ok, yes, no) { return E('span', { 'style': 'color:' + (ok ? '#2e9e
 function row(k, v) { return E('tr', { 'class': 'tr' }, [ E('td', { 'class': 'td left', 'width': '33%' }, k), E('td', { 'class': 'td left' }, v) ]); }
 function table(rows) { return E('table', { 'class': 'table' }, rows); }
 
-// 卸载原因（和云端、开发管理的代码一致；12-20 精简为 5 项，历史数据里的老代码在统计端仍可显示）
+// 卸载原因（和云端、开发管理的代码一致；页面只列这 5 项，以前用过的代码统计端仍可显示）
 var WHY = [
 	[ 'try', '只是好奇安装试一下，目前暂时还用不上' ], [ 'conn', '小程序连不上路由器、绑定不成功' ], [ 'hard', '设置太麻烦、没弄明白怎么用' ],
 	[ 'perf', '路由器空间或性能不够，无法正常安装运行' ], [ 'other', '其他' ]
@@ -114,6 +116,16 @@ var WHY = [
 // E() 的子元素只展开一层：嵌套的数组要先摊平，不然会显示成「[object HTMLElement]」
 function flat(a) { return a.reduce(function(o, x) { return o.concat(Array.isArray(x) ? flat(x) : [ x ]); }, []); }
 function mark(ok) { return ok === true ? '✓ ' : ok === false ? '✗ ' : '… '; }
+// 版本 a 比 b 低（按点分开逐段比数字，2.4.4 < 2.4.4.4）
+function vlt(a, b) {
+	var x = String(a).split('.'), y = String(b).split('.');
+	for (var i = 0; i < Math.max(x.length, y.length); i++) {
+		var p = +(x[i] || 0), q = +(y[i] || 0);
+		if (p != q) return p < q;
+	}
+	return false;
+}
+
 function stepList(items) {
 	return E('ul', { 'class': 'dt-steps-l' }, items.map(function(x) {
 		return E('li', { 'class': x.ok === false ? 'dt-red' : '' }, mark(x.ok) + x.msg);
@@ -182,7 +194,7 @@ return view.extend({
 	},
 	start: function(cmd) {
 		var self = this;
-		return fs.exec('/usr/sbin/doti', [ cmd ]).then(function(r) {
+		return fs.exec('/usr/sbin/doti', [ cmd, 'luci' ]).then(function(r) {
 			var o = {}; try { o = JSON.parse(r.stdout || '{}'); } catch (e) {}
 			if (!o.ok) ui.addNotification(null, E('p', {}, o.error == 'BUSY' ? '上一件事还没做完，请稍等' : '没能开始：' + ((r.stdout || '') + (r.stderr || '')).trim()));
 			return self.refresh();
@@ -192,11 +204,11 @@ return view.extend({
 	reinstallAsk: function() {
 		var self = this;
 		ui.showModal('重新安装一点守护', [
-			E('p', {}, '会下载安装最新版本，设置、家长、编号都保留，不用重新绑定，大约 2–5 分钟。'),
+			E('p', {}, '会下载最新版本重新安装（已是最新版本时只检查并补齐组件），设置、家长、编号都保留，不用重新绑定，大约 2–5 分钟。'),
 			E('p', { 'class': 'dt-muted' }, '安装时网页服务会重启，页面可能断开几秒，会自动重新连上。'),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, '先不装'), ' ',
-				E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { ui.hideModal(); self.start('reinstall'); } }, '重新安装')
+				E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { ui.hideModal(); self.riShow = true; self.start('reinstall'); } }, '重新安装')
 			])
 		]);
 	},
@@ -204,7 +216,7 @@ return view.extend({
 		var j = d.jobs || {}, rp = j.repair, ri = j.reinstall, busy = this.busy(d), out = [];
 		out.push(E('div', {}, [
 			E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? '' : null, 'click': ui.createHandlerFn(this, 'repair') }, '程序自检'),
-			E('span', { 'class': 'dt-muted', 'style': 'margin-left:10px' }, '检查各项组件和服务，自动修复发现的问题：补装缺的组件、重启服务、检查升级程序并马上检查升级，完成后给出自检结果。几秒到一两分钟')
+			E('span', { 'class': 'dt-muted', 'style': 'margin-left:10px' }, '检查一点守护运行是否正常，发现问题自动修好，顺便看看有没有新版本。几秒到一两分钟')
 		]));
 		// 自检结果只显示当次：这一页里跑过或正在跑才显示，刷新页面后不回放，要看就再点一次
 		if (rp && rp.st == 'run') this.rpShow = true;
@@ -215,16 +227,22 @@ return view.extend({
 			if (rp.st == 'done') {
 				var bad = (rp.steps || []).some(function(x) { return x.ok === false; });
 				out.push(E('div', { 'class': 'dt-again' + (bad ? ' dt-hot' : '') },
-					bad ? '自检发现的问题没能都修好。可用下方「重新安装」覆盖安装最新版本。' : '自检完成。仍有问题？可用下方「重新安装」。'));
+					bad ? '自检发现的问题没能都修好。可用下方「重新安装」装上最新版本、补齐组件。' : '自检完成。仍有问题？可用下方「重新安装」。'));
 			}
 		}
 		out.push(E('div', { 'style': 'margin-top:14px' }, [
 			E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': ui.createHandlerFn(this, 'reinstallAsk') }, '重新安装'),
-			E('span', { 'class': 'dt-muted', 'style': 'margin-left:10px' }, '什么情况下用：页面功能异常、程序自检后仍有问题、在线升级反复失败，或想确保回到最新版本。会下载最新版本覆盖安装，设置、家长、编号都保留，不用重新绑定；大约 2–5 分钟，期间网页服务会重启，页面断开几秒会自动重新连上。')
+			E('span', { 'class': 'dt-muted', 'style': 'margin-left:10px' }, '什么情况下用：页面功能异常、程序自检后仍有问题、在线升级反复失败，或想确保回到最新版本。会下载最新版本重新安装（已是最新版本时只检查并补齐组件），设置、家长、编号都保留，不用重新绑定；大约 2–5 分钟，期间网页服务会重启，页面断开几秒会自动重新连上。')
 		]));
-		if (ri && ri.st != 'lost') {
+		// 重新安装的进度和结果同样只显示当次：这一页里点过或正在装才显示，刷新页面后不回放旧结果（装的时候网页服务重启、页面自动重连不算刷新）
+		if (ri && ri.st == 'run') this.riShow = true;
+		if (ri && (ri.st == 'run' || (ri.st != 'lost' && this.riShow))) {
 			var head = ri.st == 'run' ? '重新安装中…（页面可能断开几秒，会自动重新连上）'
-				: ri.rc === 0 ? '✓ 重新安装完成' : ri.rc === -1 ? '✗ 没下载到安装脚本，请检查路由器能不能上网' : '✗ 没装成，详细日志在 /tmp/doti-reinstall.log';
+				: ri.rc === 0 ? (ri.to && ri.to == ri.from ? '✓ 已是最新版本 ' + ri.to + '，检查过了，一切正常'
+					: ri.to && ri.from && vlt(ri.to, ri.from) ? '✓ 已换成线上正式版 ' + ri.to + '（原来是 ' + ri.from + '，比线上新）'
+					: '✓ 重新安装完成' + (ri.to ? '，现在是 ' + ri.to + (ri.from ? '（原来是 ' + ri.from + '）' : '') : ''))
+				: ri.rc === -1 ? '✗ 没下载到安装脚本，请检查路由器能不能上网'
+				: '✗ 没装成' + (ri.why ? '：' + ri.why : '，详细日志在 /tmp/doti-reinstall.log');
 			out.push(E('div', { 'style': 'margin-top:10px;font-weight:600', 'class': ri.st == 'done' && ri.rc !== 0 ? 'dt-red' : '' }, head));
 			if ((d.reinstallLog || []).length) out.push(E('div', { 'class': 'dt-log' }, d.reinstallLog.join('\n')));
 		}
@@ -303,24 +321,43 @@ return view.extend({
 		return fs.exec('/usr/sbin/doti', [ 'uninstall', why, note, 'luci' ]).then(function(r) {
 			var o = {}; try { o = JSON.parse(r.stdout || '{}'); } catch (e) {}
 			if (!o.ok) { ui.addNotification(null, E('p', {}, o.error == 'BUSY' ? '上一件事还没做完，请稍等' : '没能开始卸载：' + ((r.stdout || '') + (r.stderr || '')).trim())); return; }
-			self.byeWait = 1; self.byeAt = Date.now();
+			self.byeWait = 1; self.byeAt = Date.now(); self.byeFail = null;
 			self.box.replaceChildren(self.byeView(false));
 			self.fast();
 		});
 	},
+	// 卸载没成功：程序包还在（状态还读得到），后台任务已结束但退出码不是 0，或进程中途没了
+	byeFailed: function(d) {
+		var u = d && d.jobs && d.jobs.uninstall;
+		return !!u && ((u.st == 'done' && u.rc !== 0) || u.st == 'lost');
+	},
+	byeFailView: function(d) {
+		var self = this, run = !!(d && d.running);
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', { 'class': 'dt-red' }, '没卸载成功'),
+			E('p', {}, '一点守护还装在路由器上，' + (run ? '孩子网络照常管理。' : '但程序没在运行，可以先点「返回」再用「程序自检」恢复。') +
+				'想卸载可以再试一次；还是不行的话，详细日志在路由器的 /tmp/doti-uninstall.log，可以发给我们看看。'),
+			E('div', { 'style': 'margin-top:14px' }, [
+				E('button', { 'class': 'cbi-button cbi-button-action', 'click': ui.createHandlerFn(this, 'byeAsk') }, '重新卸载'), ' ',
+				E('button', { 'class': 'cbi-button', 'click': function() { self.byeFail = null; return self.refresh(); } }, '返回')
+			])
+		]);
+	},
 	// 卸载进度：程序包卸掉后读不到状态了，就算卸好
 	byeView: function(done) {
+		// to：卸载后还原成的 WiFi 名（装之前就有的那个）；装之前 WiFi 是关着的就没有，不提连回哪个
 		var to = this.byeTo;
 		return E('div', { 'class': 'cbi-section' }, done ? [
 			E('h3', {}, '已卸载'),
-			E('p', {}, '谢谢您用过一点守护，希望以后还能帮上您。想回来时，打开 doti.top 复制一键安装命令。'),
-			E('p', {}, flat([ 'WiFi 正在重启，这台电脑或手机如果连的是家长 WiFi，会断开，请重新连上', to ? [ ' ', E('b', {}, to), '（没有密码）' ] : '', '。记得给 WiFi 和后台设密码。' ])),
+			E('p', {}, '一点守护加的 WiFi 和网络设置都已还原。'),
+			E('p', {}, flat([ to ? [ '原来的 WiFi「', E('b', {}, to), '」现在没有密码，记得在「网络 → 无线」设个密码，' ] : '', '后台登录密码在「系统 → 管理权」设置。' ])),
+			E('p', {}, '谢谢您用过一点守护，想回来时打开 doti.top 复制一键安装命令。'),
 			E('div', { 'style': 'margin-top:14px' }, [
 				E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { location.href = L.url(''); } }, '返回路由器管理首页')
 			])
 		] : [
 			E('h3', {}, '正在卸载…'),
-			E('p', { 'class': 'dt-muted' }, 'WiFi 会重启，这台电脑或手机如果连的是家长 WiFi，会断开，请重新连上。')
+			E('p', { 'class': 'dt-muted' }, flat([ 'WiFi 会重启一下。这台电脑或手机要是连着家长 WiFi，会断开一会儿', to ? [ '，稍后连回原来的 WiFi「', E('b', {}, to), '」' ] : '', '。' ]))
 		]);
 	},
 
@@ -366,6 +403,11 @@ return view.extend({
 			]);
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, '还差一步：绑定到微信小程序'),
+			E('div', { 'class': 'dt-ease' }, [
+				E('div', {}, [ E('b', {}, '现在全部免费'), '：不用注册，不用绑卡，微信扫一下就能用。' ]),
+				E('div', {}, [ E('b', {}, '为什么用小程序'), '：规则在手机上随时看、随时改，孩子要时间时你马上能收到；不在家也能管，家里人都能一起管。' ]),
+				E('div', {}, [ E('b', {}, '不想用了'), '：在下面「高级管理 → 卸载程序」一键卸载，一点守护加的 WiFi 和网络设置都会还原。' ])
+			]),
 			E('div', { 'class': 'dt-steps' }, [
 				first,
 				E('div', { 'class': 'dt-arrow' }, '→'),
@@ -386,17 +428,15 @@ return view.extend({
 			if (!d && !this.byeDone) {
 				this.byeDone = true;
 				// LuCI 的菜单 / 特性缓存在 luci-session-store（sessionStorage 或 localStorage，随版本），
-				// 只定向删这个键和含 menu 的键；登录态在 Cookie，不受影响
+				// 只删这一个键，别的插件的键不动；登录态在 Cookie，不受影响
 				try {
-					[ localStorage, sessionStorage ].forEach(function(store) {
-						Object.keys(store).forEach(function(k) {
-							if (k == 'luci-session-store' || k.indexOf('menu') >= 0) store.removeItem(k);
-						});
-					});
+					[ localStorage, sessionStorage ].forEach(function(store) { store.removeItem('luci-session-store'); });
 				} catch (e) {}
 			}
-			return this.byeView(!!this.byeDone);
+			if (!this.byeDone && this.byeFailed(d)) { this.byeWait = 0; this.byeFail = d.jobs.uninstall; }
+			else return this.byeView(!!this.byeDone);
 		}
+		if (this.byeFail) return this.byeFailView(d);
 		if (!d)
 			return E('div', { 'class': 'cbi-section' }, E('p', {}, '读不到一点守护的状态，请确认软件包已经装好。'));
 		var wifi = d.parentWifi || '—';

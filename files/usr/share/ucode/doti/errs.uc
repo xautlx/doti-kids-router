@@ -4,6 +4,8 @@
 
 export const TYPES = ['crash', 'stall', 'loop', 'nft', 'dns', 'cloud', 'store', 'bell', 'wifi', 'usage'];
 export const MAX_TYPES = 10, MSG_MAX = 120, CTX_LINES = 8, CTX_PER_DAY = 3, DEDUP = 60, SYS_LINES = 6;
+// 每个版本附几次现场：崩溃、卡住每次的原因可能不同，多留几次；其余第一次就够
+export const CTX_TIMES = { crash: 3, stall: 3 };
 
 // 按字节截断但不切坏 UTF-8（续字节 10xxxxxx 不能当开头）
 export function cut(s, n) {
@@ -49,7 +51,7 @@ export function note(st, typ, msg, t, ver, lines, extra) {
 	const seen = type(st.seen) == 'object' ? st.seen : {};
 	const sv = type(seen[ver]) == 'array' ? seen[ver] : [];
 	let ctx = filter(type(st.ctx) == 'array' ? st.ctx : [], c => dayOf(c.at ?? 0) == day || dayOf(c.at ?? 0) == yday);
-	if (index(sv, typ) < 0) {
+	if (length(filter(sv, x => x == typ)) < (CTX_TIMES[typ] ?? 1)) {
 		// 当天现场满了就算见过（不再试）；还没有日志可附（刚启动）先不算，下次出现再附
 		const nToday = length(filter(ctx, c => dayOf(c.at) == day));
 		if (nToday >= CTX_PER_DAY) push(sv, typ);

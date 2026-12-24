@@ -55,14 +55,14 @@ export function check(o) {
 
 // ---------- 补装：自检发现缺的组件，后台自动补装（dep-fix） ----------
 // 能补的只有装包能解决的四项：门铃组件、网页服务、在线升级验签组件、电脑版微信通道组件。
-// need：连着看到几次才补（网页服务可能正好在重启，看到两次再动手）；max：同一版本最多补几次，到了就不再自动补，等下一个版本。
+// need：连着看到几次才补（网页服务可能正好在重启，看到两次再动手）；max：同一版本最多补几次（四项一样，约 4 天），到了就不再自动补，等下一个版本。
 // 换版本（新装、升级）次数清零：新版本装好后的第一次自检（启动 3 分钟）就补，之后按 GAPS 拉长间隔，
 // 头一天密集（10 分钟、30 分钟、1、2、4 小时），之后每 6 小时一次
 export const FIX = {
 	mqtt: { need: 1, max: 20, name: '门铃组件' },
 	web: { need: 2, max: 20, name: '网页服务' },
 	usign: { need: 1, max: 20, name: '在线升级验签组件' },
-	udp: { need: 1, max: 6, name: '电脑版微信通道组件' },
+	udp: { need: 1, max: 20, name: '电脑版微信通道组件' },
 };
 export const GAPS = [ 600, 1800, 3600, 7200, 14400, 21600 ];
 
@@ -113,7 +113,8 @@ export function fixMark(st, ver, run, t) {
 };
 
 // 补装脚本的结果 r = { at, net: 0/1, r: { 名字: { ok, er } } } → { st, notes: [{ err 真假, msg }] }。
-// 网络不通（国内镜像、官方源都连不上）没真装：这次不算次数，过 10 分钟再试；装不上记运行错误（随报到上云）
+// 网络不通（国内镜像、官方源都连不上）没真装：这次不算次数，过 10 分钟再试；装不上记运行错误（随报到上云）；
+// 内存不够（mem，可用内存 KB）没装：算一次、按间隔往后推，不算错误（小内存机器上常态，靠门铃 nc 兜底等照常用）
 export function fixDone(st, ver, r) {
 	st = fixState(st, ver);
 	const notes = [];
@@ -121,8 +122,17 @@ export function fixDone(st, ver, r) {
 	for (let k in sort(keys(r.r))) {
 		const f = FIX[k], x = r.r[k], e = st.it[k];
 		if (!f) continue;
-		if (x?.ok === true) push(notes, { err: false, msg: '已补装' + f.name });
-		else if (r.net === 0) {
+		if (x?.ok === true && x?.mem != null) push(notes, { err: false, msg: '补装' + f.name + '：路由器内存不够，没装，先用系统自带的 nc 连门铃' });
+		else if (x?.ok === true) push(notes, { err: false, msg: '已补装' + f.name });
+		else if (x?.mem != null) {
+			const n = e?.n ?? 1;
+			push(notes, { err: false, msg: sprintf('补装%s：路由器可用内存只有 %dMB，这次没装（%d/%d）%s', f.name, int((x.mem ?? 0) / 1024), n, f.max, n >= f.max ? '，不再自动补' : '，过一阵再试') });
+		}
+		else if (x?.busy) {
+			// 别处正在补装（进行中）：不算这一次
+			if (e && e.n > 0) st.it[k] = { n: e.n - 1, at: (r.at ?? e.at) + GAPS[0] - gapOf(e.n - 1) };
+			push(notes, { err: false, msg: '补装' + f.name + '：后台正在补装，等它装完' });
+		} else if (r.net === 0) {
 			if (e && e.n > 0) st.it[k] = { n: e.n - 1, at: (r.at ?? e.at) + GAPS[0] - gapOf(e.n - 1) };
 			push(notes, { err: false, msg: '补装' + f.name + '：连不上软件源，过一会儿再试' });
 		} else {

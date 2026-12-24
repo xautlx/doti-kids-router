@@ -61,7 +61,7 @@ function claimNote(err) {
 		s.err = substr('' + err, 0, 24);
 		const es = type(s.errs) == 'array' ? s.errs : [];
 		push(es, { e: s.err, at: now() });
-		s.errs = lastN(es, 3);   // 最近 3 次（260 A5）
+		s.errs = lastN(es, 3);   // 最近 3 次
 	}
 	writeJson(f, s);
 }

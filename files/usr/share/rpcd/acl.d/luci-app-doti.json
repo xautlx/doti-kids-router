@@ -25,7 +25,13 @@
 				"/usr/sbin/doti repair": [
 					"exec"
 				],
+				"/usr/sbin/doti repair luci": [
+					"exec"
+				],
 				"/usr/sbin/doti reinstall": [
+					"exec"
+				],
+				"/usr/sbin/doti reinstall luci": [
 					"exec"
 				],
 				"/usr/sbin/doti uninstall *": [

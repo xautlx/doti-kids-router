@@ -3,7 +3,7 @@
 'use strict';
 import * as fs from 'fs';
 
-const VERSION = '2.2.2';
+const VERSION = '2.3.0';
 const PKG = 'doti-kids-router', UPKG = 'doti-kids-router-updater';
 const cfg = {
 	dir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
@@ -43,17 +43,47 @@ const DL_RETRY = [1800, 3600];
 // ---------- 小工具 ----------
 function now() { return getenv('DOTI_NOW') ? +getenv('DOTI_NOW') : time(); }
 function shq(s) { return "'" + replace('' + s, "'", "'\\''") + "'"; }
-function log(msg) {
-	system('logger -t doti-update ' + shq(msg) + ' 2>/dev/null');
+// 日志分级（系统日志优先级，logread 里每行带级别）：logDebug 判断过程、「为什么没做」（平时不输出）/ log 正常动作（info）/
+// logWarn 不正常但能自己恢复 / logErr 出错、失败。warn、error 始终输出；debug 要打开：环境变量 DOTI_LOG_LEVEL=debug（测试），
+// 或 echo debug > /etc/doti/loglevel（排查，24 小时后自动不算，忘了删也不会一直刷）。哪里有问题、怀疑哪里就在哪里加，查完不删
+function logAt(pri, msg) {
+	system('logger -p user.' + pri + ' -t doti-update ' + shq(msg) + ' 2>/dev/null');
 	if (getenv('DOTI_UPD_LOG')) { const f = fs.open(getenv('DOTI_UPD_LOG'), 'a'); if (f) { f.write(msg + '\n'); f.close(); } }
 }
+function log(msg) { logAt('notice', msg); }
+function logWarn(msg) { logAt('warning', msg); }
+function logErr(msg) { logAt('err', msg); }
+function debugOn() {
+	if (getenv('DOTI_LOG_LEVEL')) return getenv('DOTI_LOG_LEVEL') == 'debug';
+	const f = cfg.etc + '/loglevel', s = fs.stat(f);
+	return !!s && time() - s.mtime < 86400 && trim(fs.readfile(f) ?? '') == 'debug';
+}
+function logDebug(msg) { if (debugOn()) logAt('debug', '[调试] ' + msg); }
 function sh(cmd) { const p = fs.popen(cmd, 'r'); if (!p) return ''; const s = p.read('all'); p.close(); return trim(s ?? ''); }
+function uptime() { const u = fs.readfile(getenv('DOTI_UPTIME') || '/proc/uptime'); return u != null ? +split(u, ' ')[0] : 0; }
+// 外部命令限总时长：超时先 TERM、5 秒后 KILL，退出码 143 / 137（timedOut）。看着的计时进程命令结束时一起收掉，不留睡着的进程。
+// 命令自己的标准错误由调用方重定向，外层 sh 的作业提示（Terminated）丢掉
+function limited(cmd, secs) {
+	return sprintf("sh -c %s", shq(sprintf("%s & p=$!; ( trap 'kill $s 2>/dev/null; exit 0' TERM; sleep %d & s=$!; wait $s; kill $p 2>/dev/null; sleep 5; kill -9 $p 2>/dev/null ) & w=$!; wait $p; r=$?; kill $w 2>/dev/null; exit $r", cmd, secs))) + ' 2>/dev/null';
+}
+const timedOut = rc => rc == 143 || rc == 137;
+// 自己的进程号（锁里记它）：popen 起的 sh 的父进程就是自己
+let MYPID = null;
+function mypid() { if (MYPID == null) MYPID = +sh('echo $PPID'); return MYPID; }
 function readJson(f, d) { const s = fs.readfile(f); if (s == null) return d; try { return json(s); } catch (e) { return d; } }
 function writeJson(f, o) { fs.writefile(f + '.tmp', sprintf('%J', o)); fs.rename(f + '.tmp', f); }
+// 关键文件（升级状态、当前版本下载信息、待装、坏版本、最低版本、升级结果、暂停管控、在用副本）：同目录临时文件写 → 读回核对 → 改名 → 再读核对，
+// 任何一步不对返回 false（闪存满、只读、短写），调用方决定能不能往下走
+function writeSafe(f, data) {
+	const tmp = f + '.tmp';
+	if (fs.writefile(tmp, data) == null || fs.readfile(tmp) != data || !fs.rename(tmp, f)) { fs.unlink(tmp); return false; }
+	return fs.readfile(f) == data;
+}
+function writeJsonSafe(f, o) { return writeSafe(f, sprintf('%J', o)); }
 function rnd() { const f = fs.open('/dev/urandom', 'r'), b = f.read(2); f.close(); return (ord(b, 0) * 256 + ord(b, 1)) / 65535.0; }
 function mtime(f) { const s = fs.stat(f); return s ? s.mtime : 0; }
 function today(t) { const lt = localtime(t); return sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday); }
-// 自己出的错（DSN 270）：按天计数（今天、昨天），随心跳报；只有几个固定的键，出任何错都不影响升级。
+// 自己出的错：按天计数（今天、昨天），随心跳报；只有几个固定的键，出任何错都不影响升级。
 // nousign 不算错：系统没有 usign、用了内置验签（每份新的升级信息记一次）
 const UERR_KEYS = ['dl', 'sig', 'nousign', 'fail', 'rollback', 'self', 'step', 'ck'];
 function uerr(k) {
@@ -65,10 +95,28 @@ function uerr(k) {
 		writeJson(F('uerr.json'), o);
 	} catch (e) {}
 }
+// 关键文件分三种：没有（null）、能用（对象，且通过 ok 核对必需字段）、坏了（不是 JSON、不是对象、缺必需字段）。
+// 坏了的改名成 <文件>.bad-<时间> 留现场、记错误，按没有返回；调用方据 bad 标记决定怎么收尾（升级状态坏了不能当没在升级）
+let badSeen = {};
+const isVer = x => type(x) == 'string' && !!match(x, /^[0-9]+(\.[0-9]+){1,3}$/);
+function readKey(f, ok) {
+	const s = fs.readfile(f);
+	if (s == null) return null;
+	let o = null;
+	try { o = json(s); } catch (e) { o = null; }
+	if (type(o) == 'object' && (!ok || ok(o))) return o;
+	const to = f + '.bad-' + now();
+	fs.rename(f, to);
+	badSeen[f] = true;
+	uerr('step');
+	logErr('文件坏了，已改名留着：' + to);
+	return null;
+}
 // 云端主地址和备用地址：主地址网络不通（没有 JSON 回包）时用备用
 function cloudUrls() {
-	const a = getenv('DOTI_CLOUD') || trim(fs.readfile('/usr/share/doti/cloud') ?? '');
-	const b = getenv('DOTI_CLOUD_BACKUP') ?? trim(fs.readfile('/usr/share/doti/cloud-backup') ?? '');
+	const sys = getenv('DOTI_SYSROOT') || '';
+	const a = getenv('DOTI_CLOUD') || trim(fs.readfile(sys + '/usr/share/doti/cloud') ?? '');
+	const b = getenv('DOTI_CLOUD_BACKUP') ?? trim(fs.readfile(sys + '/usr/share/doti/cloud-backup') ?? '');
 	return filter([a, b], (u, i) => u && (i == 0 || u != a));
 }
 
@@ -368,35 +416,15 @@ function pm() {
 	return cfg.pm;
 }
 function ext() { return pm() == 'apk' ? 'apk' : 'ipk'; }
-// 这次要用的包：{ file, sha256, size }；apk 系统只认签名信息里的 apk 那组，没有就不升级
+// 这次要用的包：{ file, sha256, size, urls }；apk 系统只认签名信息里的 apk 那组（下载地址也用它自己的 urls），没有就不升级
 function pkgOf(o) {
-	if (pm() == 'apk') return o.apk ? { file: o.apk.file ?? PKG + '-' + o.version + '-r1.apk', sha256: o.apk.sha256, size: o.apk.size } : null;
+	if (pm() == 'apk') return o.apk ? { file: o.apk.file ?? PKG + '-' + o.version + '-r1.apk', sha256: o.apk.sha256, size: o.apk.size, urls: o.apk.urls ?? [] } : null;
 	return { file: o.file ?? (o.pkg == UPKG ? UPKG + '_' + o.version + '.uc' : PKG + '_' + o.version + '-1_all.ipk'), sha256: o.sha256, size: o.size, urls: [ ...(o.urls ?? []), ...(o.url ? [ o.url ] : []) ] };
 }
-// 本地包：current 是装着的版本（回滚用），prev 是再上一个
-function cur() { return F('current.' + ext()); }
+// 回滚不在闪存里留安装包：只记当前版本的签名下载信息（cur-info.json，几百字节）。
+// 升级前按它把当前版本下载到内存（/tmp）当回滚包；内存里的没了（中途重启）就在放开网络后按它重新下载
 function newFile() { return cfg.tmp + '/doti-new.' + ext(); }
 function sha256file(f) { const m = match(sh('sha256sum ' + shq(f) + ' 2>/dev/null'), /^([0-9a-f]{64})/); return m ? m[1] : ''; }
-// 先复制到临时文件并核对 sha256，再替换回滚包并记录版本；写坏时保留已有副本。
-function keepPkg(f, v, sha) {
-	if (!match(sha ?? '', /^[0-9a-f]{64}$/)) return;
-	// 包已完整落盘而版本记录没写成时，只补记录，避免再占一份整包空间。
-	if (sha256file(cur()) != sha) {
-		const tmp = cur() + '.new';
-		if (system('cp ' + shq(f) + ' ' + shq(tmp)) != 0 || sha256file(tmp) != sha) {
-			fs.unlink(tmp); log('回滚用的包没存好，保留已有副本，下次报到再取'); return;
-		}
-		if (!fs.rename(tmp, cur())) { fs.unlink(tmp); log('回滚用的包无法替换，下次报到再取'); return; }
-	}
-	writeJson(F('current.json'), { version: v, sha256: sha });
-}
-function keepNew(f, v) { const sha = sha256file(f); fs.rename(cur(), F('prev.' + ext())); keepPkg(f, v, sha); }
-// 本地回滚包可用：版本对得上，记了 sha256 的还要和文件一致（老版本存的没记，只看版本）
-function curOk(v) {
-	const c = readJson(F('current.json'), null);
-	if (!fs.stat(cur()) || c?.version != v) return false;
-	return c.sha256 == null || sha256file(cur()) == c.sha256;
-}
 // ---------- 主程序的状态 ----------
 function identity() { return readJson(cfg.etc + '/identity.json', {}); }
 function mainVersion() { const v = match(fs.readfile(cfg.main) ?? '', /const VERSION = '([^']+)'/); return v ? v[1] : ''; }
@@ -414,26 +442,52 @@ function installed() {
 // 已经写入目标版本但装包失败时也不能靠下一次 no-op 掩盖失败。
 // 装包的输出和退出码留一份（升级失败时随现场上传，见 sceneUp）
 const PKGLOG = () => cfg.tmp + '/doti-update-pkg.log';
-let pkgRc = null;
-function pkgRun(cmd) { pkgRc = system(cmd + ' >>' + shq(PKGLOG()) + ' 2>&1'); return pkgRc; }
+// 包管理器每条命令最多 10 分钟，一次 pkgInstall 合计最多 30 分钟（按开机时长）：卡住的命令不会让常驻进程停住、看门狗失效。
+// 超时了不再重试、不更新软件源（pkgTimeout），由调用方保持放开、过一阵再回滚，不在刚杀掉的包管理器后面马上装第二次
+const PM_MAX = +(getenv('DOTI_PM_TIMEOUT') || 600), PM_BUDGET = 1800;
+let pkgRc = null, pkgTimeout = false, pkgStart = 0;
+// 这一条命令最多能用多久：不超过给的上限，也不超过这次装包剩下的总预算；预算用完返回 0（不再发起命令，按超时算）
+function pkgLeft(cap) { const u = uptime(); return pkgStart > 0 && u > 0 ? max(0, min(cap, int(PM_BUDGET - (u - pkgStart)))) : cap; }
+function pkgRun(cmd) {
+	const lim = pkgLeft(PM_MAX);
+	if (lim < 1) { pkgTimeout = true; pkgRc = 143; logErr('装包：总时限已用完，不再发起'); return pkgRc; }
+	pkgRc = system(limited(cmd + ' >>' + shq(PKGLOG()) + ' 2>&1', lim));
+	if (timedOut(pkgRc)) { pkgTimeout = true; logErr(sprintf('装包：包管理器 %d 秒没结束，已停掉', lim)); }
+	return pkgRc;
+}
+function pkgOver() { const u = uptime(); return pkgTimeout || (pkgStart > 0 && u - pkgStart > PM_BUDGET); }
+// 包管理器被别的程序占着（多半是刚装好时的后台补装正在装组件）：不是缺依赖，等一会儿再装（每 15 秒、最多 5 分钟），不算失败。
+// 不等的话会走「缺依赖 → 更新软件源再装」，几秒内连败、白白回滚
+const PM_LOCKED = /Could not lock|Unable to lock|Resource temporarily unavailable|database is locked/i;
+function pkgTry(cmd) {
+	for (let i = 0; ; i++) {
+		const at = length(fs.readfile(PKGLOG()) ?? '');
+		if (pkgRun(cmd) == 0) return 0;
+		if (pkgOver() || i >= 20 || !match(substr(fs.readfile(PKGLOG()) ?? '', at), PM_LOCKED)) return pkgRc;
+		if (i == 0) logWarn('装包：包管理器正被别的程序占着（多半是后台在补装组件），等它装完再装');
+		logDebug(sprintf('装包：包管理器被占着，第 %d 次等待', i + 1));
+		system('sleep ' + (+(getenv('DOTI_PM_LOCK_WAIT') ?? 15)));
+	}
+}
 function pkgInstall(f, ver) {
 	if (installed() == ver) { log('拒绝同版本覆盖安装；需要修复时请使用不同版本的修复包'); return false; }
-	fs.writefile(PKGLOG(), ''); pkgRc = null;
+	fs.writefile(PKGLOG(), ''); pkgRc = null; pkgTimeout = false; pkgStart = uptime();
 	if (pm() != 'apk') {
 		const cmd = sprintf('%s install --force-downgrade %s', cfg.opkg, shq(f));
-		if (pkgRun(cmd) == 0) return true;
-		for (let i = 1; i <= 2; i++) {
+		if (pkgTry(cmd) == 0) return true;
+		for (let i = 1; i <= 2 && !pkgOver(); i++) {
 			if (installed() == ver) return false;
 			log(sprintf('装不上（可能缺依赖），更新软件源列表后再装（第 %d 次）', i));
 			// 软件源连不上时 opkg update 可能卡很久：限 5 分钟
-			system(sprintf('(%s update >/dev/null 2>&1 & p=$!; (sleep 300; kill $p) >/dev/null 2>&1 & w=$!; wait $p; kill $w) >/dev/null 2>&1', cfg.opkg));
-			if (pkgRun(cmd) == 0) return true;
+			const ul = pkgLeft(300);
+			if (ul < 1 || timedOut(system(limited(sprintf('%s update >/dev/null 2>&1', cfg.opkg), ul) + ' >/dev/null 2>&1'))) { pkgTimeout = true; logErr('装包：更新软件源列表超时，已停掉'); return false; }
+			if (pkgTry(cmd) == 0) return true;
 		}
 		return false;
 	}
-	if (pkgRun(sprintf('%s add --allow-untrusted --no-network %s', cfg.apk, shq(f))) == 0) return true;
-	if (installed() == ver) return false;
-	return pkgRun(sprintf('%s add --allow-untrusted %s', cfg.apk, shq(f))) == 0;
+	if (pkgTry(sprintf('%s add --allow-untrusted --no-network %s', cfg.apk, shq(f))) == 0) return true;
+	if (installed() == ver || pkgOver()) return false;
+	return pkgTry(sprintf('%s add --allow-untrusted %s', cfg.apk, shq(f))) == 0;
 }
 
 // ---------- 云端 ----------
@@ -446,7 +500,7 @@ function post(op, body) {
 	fs.chmod(f, 0600);
 	let r = null;
 	for (let u in us) {
-		const out = sh(sprintf('%s -q -T 30 -O - --post-file=%s %s 2>/dev/null', cfg.fetch, shq(f), shq(u)));
+		const out = sh(limited(sprintf('%s -q -T 30 -O - --post-file=%s %s 2>/dev/null', cfg.fetch, shq(f), shq(u)), 90));
 		try { r = json(out); } catch (e) { r = null; }
 		if (type(r) == 'object') break;
 		r = null;
@@ -515,6 +569,7 @@ function signed(x) {
 		(o.tag != null && !match('' + o.tag, /^[A-Za-z0-9._-]{1,32}$/)) || (o.file != null && !match('' + o.file, /^[A-Za-z0-9._-]{1,96}$/)) ||
 		!match(o.sha256 ?? '', /^[0-9a-f]{64}$/) || type(o.size) != 'int' || o.size <= 0 || o.size > 4 * 1024 * 1024) return null;
 	if (o.apk != null && (type(o.apk) != 'object' || (o.apk.file != null && !match('' + o.apk.file, /^[A-Za-z0-9._-]{1,96}$/)) ||
+		(o.apk.urls != null && (type(o.apk.urls) != 'array' || length(o.apk.urls) > 8 || length(filter(o.apk.urls, u => !okUrl(u))))) ||
 		!match(o.apk.sha256 ?? '', /^[0-9a-f]{64}$/) || type(o.apk.size) != 'int' || o.apk.size <= 0 || o.apk.size > 4 * 1024 * 1024)) return null;
 	return o;
 }
@@ -533,7 +588,7 @@ function download(o, f, p) {
 	if (!p) p = { file: o.file ?? UPKG + '_' + o.version + '.uc', sha256: o.sha256, size: o.size, urls: [ ...(o.urls ?? []), ...(o.url ? [ o.url ] : []) ] };
 	for (let u in sources(o, p)) {
 		fs.unlink(f);
-		system(sprintf('%s -q -T 60 -O %s %s >/dev/null 2>&1', cfg.fetch, shq(f), shq(u)));
+		system(limited(sprintf('%s -q -T 60 -O %s %s >/dev/null 2>&1', cfg.fetch, shq(f), shq(u)), 300));   // -T 只管没动静多久，慢慢滴的另限总时长
 		const s = fs.stat(f);
 		if (s && s.size == p.size && sha256file(f) == p.sha256) return true;
 		log('下载源不可用或校验不对，换下一个：' + u);
@@ -548,47 +603,147 @@ function memoryKB() {
 }
 function ramPkg() { return cfg.tmp + '/doti-rollback.' + ext(); }
 function ramOk(st) { if (!st?.ram) return false; return st.ram.version == st.prev && match(st.ram.sha256 ?? '', /^[0-9a-f]{64}$/) && fs.stat(ramPkg())?.size == st.ram.size && sha256file(ramPkg()) == st.ram.sha256; }
-// 恢复到闪存成功前保留内存副本和状态，进程中断后仍可收尾。
-function restoreRam(st) {
-	if (!st?.ram) return true;
-	if (curOk(st.prev)) { fs.unlink(ramPkg()); return true; }
-	if (!ramOk(st)) return false;
-	keepPkg(ramPkg(), st.prev, st.ram.sha256);
-	if (!curOk(st.prev)) return false;
-	system('sync');
-	fs.unlink(ramPkg());
-	return true;
+// 记下的当前版本下载信息（验签过、版本对得上才算）
+function curInfo(v) {
+	const x = readKey(F('cur-info.json')), o = x ? signed(x) : null;
+	return o && o.pkg == PKG && pkgOf(o) && o.version == (v ?? installed()) ? o : null;
 }
-function savedState(st) {
-	const file = F('state.json'), tmp = file + '.tmp', data = sprintf('%J', st);
-	fs.writefile(tmp, data);
-	if (fs.readfile(tmp) != data || !fs.rename(tmp, file)) { fs.unlink(tmp); return false; }
-	return fs.readfile(file) == data;
+// 写不上不挡升级收尾：旧的下载信息版本对不上就不算数，报到时 haveCurrent 为假、云端补发
+function saveCurInfo(x) {
+	if (type(x) != 'object') return;
+	fs.mkdir(cfg.dir, 0700);
+	if (!writeJsonSafe(F('cur-info.json'), x)) { uerr('step'); logErr('当前版本的下载信息没写上（闪存满或只读），下次报到再取'); }
 }
+// 以前的升级程序在闪存里留的回滚包和记录：不再需要，清掉腾出空间（有没收尾的升级时先留着，回滚可能还要用）
+const OLD_PKGS = ['current.ipk', 'current.apk', 'prev.ipk', 'prev.apk', 'current.json'];
+function dropOldPkgs() {
+	if (fs.stat(F('state.json'))) return;
+	let n = 0;
+	for (let f in OLD_PKGS) if (fs.stat(F(f))) { fs.unlink(F(f)); n++; }
+	if (n) log('闪存里不再存回滚用的安装包，已清掉以前留的 ' + n + ' 个文件');
+}
+// 回滚用的旧版本安装包：升级前下到内存里的那份校验对就用；没了按记下的下载信息重新下载。
+// 以前的升级程序留在闪存里的回滚包（升级途中换成了新升级程序）也认
+function oldPkg(prev, st) {
+	if (ramOk(st)) return ramPkg();
+	const c = readJson(F('current.json'), null), legacy = F('current.' + ext());
+	if (c?.version == prev && fs.stat(legacy) && (c.sha256 == null || sha256file(legacy) == c.sha256)) return legacy;
+	// 记下的下载信息已经换成新版本的（成功收尾途中断电）：用升级开始时存进状态的旧版本签名信息
+	let ci = curInfo(prev);
+	if (!ci && type(st?.cur) == 'object') { const o = signed(st.cur); if (o && o.pkg == PKG && o.version == prev && pkgOf(o)) ci = o; }
+	const op = ci ? pkgOf(ci) : null;
+	if (op && download(ci, ramPkg(), op)) { log('回滚用的旧版本安装包已重新下载'); return ramPkg(); }
+	return null;
+}
+function savedState(st) { return writeJsonSafe(F('state.json'), st); }
 
 // ---------- 锁 ----------
-// held：这个进程拿着锁（出异常时据此放掉）
+// 锁是目录（mkdir 原子），里面 pid 文件记持有者。持有者进程不在了就接管；还在就不抢，不管拿了多久（装包有总时限，不会无限卡）。
+// 进程号被别的程序重用：有 /proc 时核对命令行里有 doti-update / ucode。没有 pid 文件的（老版本留下的、刚建还没写）按目录时间，超过 30 分钟清掉。
+// 放锁只放自己的。held：这个进程拿着锁（出异常时据此放掉）
 let held = false;
+const LOCK = () => cfg.tmp + '/doti-updater.lock';
+function alive(pid) {
+	if (pid <= 0 || system(sprintf('kill -0 %d 2>/dev/null', pid)) != 0) return false;
+	const c = fs.readfile('/proc/' + pid + '/cmdline');
+	return c == null || index(c, 'doti-update') >= 0 || index(c, 'ucode') >= 0;
+}
+function lockDrop(l) { fs.unlink(l + '/pid'); fs.rmdir(l); }
 function lock() {
-	const l = cfg.tmp + '/doti-updater.lock', st = fs.stat(l);
-	if (st && time() - st.mtime > LOCK_STALE) { fs.rmdir(l); log('清掉残留的锁'); }
+	const l = LOCK(), st = fs.stat(l);
+	if (st) {
+		const pid = +(trim(fs.readfile(l + '/pid') ?? '') || 0);
+		if (pid > 0 && pid != mypid() && !alive(pid)) { lockDrop(l); log(sprintf('接管锁：持有者（进程 %d）已经不在', pid)); }
+		else if (!pid && time() - st.mtime > LOCK_STALE) { lockDrop(l); log('清掉残留的锁'); }
+	}
 	held = fs.mkdir(l) != null;
+	if (held) fs.writefile(l + '/pid', '' + mypid());
 	return held;
 }
-function unlock() { fs.rmdir(cfg.tmp + '/doti-updater.lock'); held = false; }
+function unlock() {
+	const l = LOCK(), pid = +(trim(fs.readfile(l + '/pid') ?? '') || 0);
+	if (!pid || pid == mypid()) lockDrop(l);
+	else logWarn(sprintf('锁已经被进程 %d 接管，不放别人的锁', pid));
+	held = false;
+}
 
 // ---------- 放开网络 ----------
 // 停管控、删掉一点守护的全部规则表（限速、屏蔽、统计），孩子网络全部放开。管控程序坏到停不下来也照样删表。
 // 宁可短时间不管，也不能卡在限速、全家没法上网
 const TABLES = ['doti', 'doti_limit', 'doti_dns'];
+const isNum = x => type(x) == 'int' || type(x) == 'double';
+// 一点守护的规则表还在不在（任何一张：限速、统计、屏蔽 DNS 转发卡住都会影响孩子上网）
+// 查不了（nft list tables 本身失败）返回 null：查询失败不能当成表不在
+function tablesOn() {
+	const out = sh(cfg.nft + ' list tables 2>/dev/null; echo "rc=$?"'), m = match(out, /rc=([0-9]+)$/);
+	if (!m || +m[1] != 0) return null;
+	const ls = map(split(out, '\n'), l => trim(l));
+	return filter(TABLES, t => index(ls, 'table inet ' + t) >= 0);
+}
+// 规则在不在；查不了按在算（放开后恢复不在查不清时拉起管控）
+function rulesOn() { const t = tablesOn(); return t == null || length(t) > 0; }
+// 删三张规则表，删完复查：还在就再删一次，仍在记错误；查不了也记错误（都返回 false，不说「已放开」）
+function dropTables() {
+	for (let i = 0; i < 2; i++) {
+		for (let t in TABLES) system(sprintf('%s delete table inet %s >/dev/null 2>&1', cfg.nft, t));
+		const left = tablesOn();
+		if (left != null && !length(left)) return true;
+		const what = left == null ? '查不了规则表（nft 查询失败）' : '规则表还在（' + join('、', left) + '）';
+		if (i) logErr('放开网络：' + what + '，没法确认已放开，孩子网络可能还在管控');
+		else logWarn('放开网络：删过之后' + what + '，再删一次');
+	}
+	return false;
+}
+// 放开的起点（按开机时长）记在内存盘：放开后恢复从这里起算，不按开机时长或状态文件的年龄
+let lastOpen = true;   // 最近一次放开确认删干净了没有（结果原因里如实写）
+const openTxt = () => lastOpen ? '已放开网络' : '已尝试放开网络但没确认规则表都删掉';
 function failOpen() {
 	system(sprintf('%s stop >/dev/null 2>&1', shq(cfg.initd)));
-	for (let t in TABLES) system(sprintf('%s delete table inet %s >/dev/null 2>&1', cfg.nft, t));
+	const ok = dropTables();
+	lastOpen = ok;
+	fs.mkdir(cfg.run, 0700);
+	writeJson(cfg.run + '/open.json', { up: uptime(), at: now() });
+	if (ok) log('已放开网络：管控已停，三张规则表确认都已删除');
+	return ok;
 }
-function mainStart() { system(sprintf('%s start >/dev/null 2>&1', shq(cfg.initd))); }
-// 一点守护的规则表还在不在（任何一张：限速、统计、屏蔽 DNS 转发卡住都会影响孩子上网）
-function rulesOn() { for (let t in TABLES) if (system(sprintf('%s list table inet %s >/dev/null 2>&1', cfg.nft, t)) == 0) return true; return false; }
-function uptime() { const u = fs.readfile(getenv('DOTI_UPTIME') || '/proc/uptime'); return u != null ? +split(u, ' ')[0] : 0; }
+function mainStart() { return system(sprintf('%s start >/dev/null 2>&1', shq(cfg.initd))); }
+
+// ---------- 暂停管控（hold.json） ----------
+// 升级、回滚、等旧版本安装包、回滚不了时写在闪存里：{ why, at, until[, ver] }。重启路由器、手动重启服务也一直有效，
+// 主程序启动和每一圈都看它：有效期内不下发规则、不计时（等同放开），只照常写状态和自检，供体检判断；看门狗和放开后恢复都不动。
+// 过了 until 自动失效（离 until 超过 2 天的也不算，防时间异常），带 ver 的只对这个版本的主程序有效（装上别的版本就不再挡）。
+// 回滚不了（fail）、再试运行（retry）的到期也不失效（主程序那边照样暂停），只表示可以再试运行一次：由放开后恢复处理，体检通过才清掉。
+// 回到健康的版本（升级成功、回滚成功）就清掉
+const HOLD_TRIAL = 3600, HOLD_FAIL = 86400, HOLD_MAX = 2 * 86400;
+const HOLD_WHY = { upgrade: '升级试运行', rollback: '回滚试运行', rbwait: '回滚等旧版本安装包', fail: '回滚不了', retry: '回滚不了后再试运行' };
+// 写上了返回 true；写不上记错误返回 false（升级前写不上就不开始升级）
+function holdSet(why, secs, ver) {
+	const h = { why, at: now(), until: now() + secs };
+	if (ver) h.ver = ver;
+	fs.mkdir(cfg.dir, 0700);
+	if (!writeJsonSafe(F('hold.json'), h)) { uerr('step'); logErr('暂停管控的标记没写上（闪存满或只读）'); return false; }
+	logDebug(sprintf('暂停管控：%s，%d 秒内有效', HOLD_WHY[why] ?? why, secs));
+	return true;
+}
+function holdClear() {
+	if (!fs.stat(F('hold.json'))) return true;
+	fs.unlink(F('hold.json'));
+	if (fs.stat(F('hold.json'))) { uerr('step'); logErr('暂停管控的标记删不掉，主程序会一直不管控，要人工处理'); return false; }
+	log('解除暂停管控');
+	return true;
+}
+// 到期时间离现在超过 2 天（系统时间改过）：不当失效，按现在重算（回滚不了的 1 天，其余 1 小时），主程序那边也照样暂停。
+// 回滚不了、再试运行的到期了返回带 due 的（还在暂停，可以再试运行了）
+function holdOn() {
+	const h = readJson(F('hold.json'), null), t = now();
+	if (type(h) != 'object' || !isNum(h.until)) return null;
+	if (h.until <= t) return h.ver != null && h.ver == mainVersion() && (h.why == 'fail' || h.why == 'retry') ? { ...h, due: true } : null;
+	if (h.until - t > HOLD_MAX) {
+		h.until = t + (h.why == 'fail' ? HOLD_FAIL : HOLD_TRIAL);
+		if (writeJsonSafe(F('hold.json'), h)) log('暂停管控的到期时间不对（系统时间改过），按现在重算');
+	}
+	return h.ver == null || h.ver == mainVersion() ? h : null;
+}
 
 // ---------- 体检、回滚 ----------
 // 网络现状（体检比的是升级前后）：
@@ -623,21 +778,25 @@ function netWorse(base) {
 	return join('；', why);
 }
 // 通过返回 ''，否则返回原因。base：升级前就没起来的射频，体检不看它们
-// （没有无线网卡却留着射频配置的、某个射频驱动本来就起不来的路由器，不能因此判新版本坏）
-function health(ver, t0, base) {
-	const end = time() + cfg.wait, seen = [];
-	let why = '';
-	while (true) {
+// （没有无线网卡却留着射频配置的、某个射频驱动本来就起不来的路由器，不能因此判新版本坏）。
+// 不拿系统时间比：校时（前拨、后拨、没有 RTC）不影响判断。常驻程序活着 = 体检期间亲眼看到状态文件变了至少两次（和体检开始时看到的不同），
+// 放行前最近一次变化还要在最近 1 分钟内（体检时间短于 2 分钟时取它的一半；先写了两次、后来卡住的不算）。等多久按睡了几步算（cfg.wait 秒），也不受改时间影响
+const HC_FRESH = 60;
+function health(ver, base) {
+	const steps = max(1, int(cfg.wait * 1000 / cfg.step)), fresh = max(2, int(min(HC_FRESH, cfg.wait / 2) * 1000 / cfg.step));
+	const m0 = mtime(cfg.run + '/status.json');
+	let why = '', last = m0, changes = 0, at = -1, warned = false;
+	for (let i = 0; ; i++) {
 		why = '';
-		if (installed() != ver || mainVersion() != ver) why = '装上的版本不对';
+		// 试运行期间暂停管控：不认暂停的老主程序（回滚回去的老版本）会照旧建规则表，体检这段时间里也看着删
+		if (holdOn() && rulesOn()) { if (!warned) { warned = true; logWarn('试运行期间规则表又出现了（主程序不认暂停），再删掉'); } dropTables(); }
+		const m = mtime(cfg.run + '/status.json');
+		if (m != last) { last = m; changes++; at = i; }
+		if (installed() != ver || mainVersion() != ver) return '装上的版本不对';   // 装包已经结束，版本不对不会自己变好：不用等
 		else if (trim(fs.readfile(cfg.run + '/confirm') ?? '') != ver) why = '新版本没有自检通过';
-		else {
-			const m = mtime(cfg.run + '/status.json');
-			if (m >= t0 && index(seen, m) < 0) push(seen, m);
-			if (length(seen) < 2) why = '常驻程序状态没在更新';
-			else why = netWorse(base);
-		}
-		if (!why || time() >= end) return why;
+		else if (changes < 2 || i - at > fresh) why = '常驻程序状态没在更新';
+		else why = netWorse(base);
+		if (!why || i >= steps) return why;
 		sleep(cfg.step);
 	}
 }
@@ -645,23 +804,53 @@ function health(ver, t0, base) {
 // 记哪项没过、升级前后的网络、装包退出码和最后几行、回滚结果、管控程序在不在跑、规则在不在（是否放开了网络），
 // 再带升级程序和一点守护自己的日志（去掉 MAC 和密码）；存 scene.json，传上去前每次报到成功后再试
 let net0 = null;   // 这次升级前的网络现状（install / finishPending 设）
-function scrub(l) {
-	l = replace(l, /([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/g, 'xx:xx:xx:xx:xx:xx');
-	return replace(l, /(key|password|passwd|psk|secret|token)(["']?[ \t]*[=:][ \t]*["']?)[^ \t"',}]+/gi, (m, k, sep) => k + sep + '***');
+// 和主程序 doti.diag 的 scrubLog 一样（升级程序是单文件，抄一份）
+function scrub(s) {
+	s = '' + (s ?? '');
+	s = replace(s, /[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}/g, 'xx:xx:xx:xx:xx:xx');
+	s = replace(s, /(key|password|passwd|psk|pw|secret|token|sig)(["']?[ \t]*[=:][ \t]*)("[^"]*"|'[^']*'|[^ \t,;}]+)/gi, (m, k, sep) => k + sep + '***');
+	return s;
 }
 const nl = a => length(a ?? []) ? join('、', a) : '无';
 // 数组最后 n 项（老版本 ucode 没有 slice）
 function lastN(a, n) { const o = []; for (let i = length(a) > n ? length(a) - n : 0; i < length(a); i++) push(o, a[i]); return o; }
+// 这次升级每一步的结果（下载、安装、启动、体检、取旧包、回滚、放开）：{ s, ok, rc?, d?, tail? }。每次开始升级、开机收尾时清空，
+// 不带上一次的；装包每一步各留自己的退出码和输出最后几行（去掉 MAC 和密码），新包装失败、回滚装成功不会混成一个结果
+let steps = [];
+function stepsReset() { steps = []; pkgRc = null; fs.writefile(PKGLOG(), ''); }
+// 最多留 16 步：和上一步同名同结果（多轮等待）的合并计次；超了留第一个失败的步骤（没有就留第一步）和最近 15 步
+const STEPS_MAX = 16;
+function stepNote(s, ok, x) {
+	const e = { s, ok: !!ok, ...(x ?? {}) }, l = length(steps) ? steps[length(steps) - 1] : null;
+	if (l && l.s == e.s && l.ok == e.ok && e.rc == null && !e.tail) { l.n = (l.n ?? 1) + (e.n ?? 1); if (e.d) l.d = e.d; return; }
+	push(steps, e);
+	if (length(steps) <= STEPS_MAX) return;
+	let f = 0;
+	for (let i = 0; i < length(steps); i++) if (!steps[i].ok) { f = i; break; }
+	const n = length(steps), k0 = f < n - (STEPS_MAX - 1) ? n - (STEPS_MAX - 1) : n - STEPS_MAX, keep = k0 == n - STEPS_MAX ? [] : [steps[f]];
+	for (let i = k0; i < n; i++) push(keep, steps[i]);
+	steps = keep;
+}
+function pkgStep(s, ok) {
+	stepNote(s, ok, { rc: pkgRc, tail: map(lastN(filter(split(fs.readfile(PKGLOG()) ?? '', '\n'), x => length(trim(x))), 4), x => scrub(substr(x, 0, 160))) });
+}
+function stepLines() {
+	const out = [];
+	for (let x in steps) {
+		push(out, sprintf('步骤 %s：%s%s%s%s', x.s, x.ok ? '成功' : '失败', x.n > 1 ? ' ×' + x.n : '', x.rc != null ? '，退出码 ' + x.rc : '', x.d ? '（' + x.d + '）' : ''));
+		for (let l in x.tail ?? []) push(out, '  ' + x.s + '输出：' + l);
+	}
+	return out;
+}
 function sceneSave(prev, to, res, reason) {
 	const n = netState(), age = mtime(cfg.run + '/status.json') ? now() - mtime(cfg.run + '/status.json') : -1;
-	const tail = map(lastN(filter(split(fs.readfile(PKGLOG()) ?? '', '\n'), x => length(trim(x))), 8), x => scrub(substr(x, 0, 200)));
 	const lines = [
 		sprintf('升级现场：%s → %s，结果 %s；升级程序 %s，主程序现在 %s', prev, to, res, VERSION, installed() || '?'),
 		'原因：' + (reason ?? ''),
 		sprintf('管控程序状态：%s；管控规则：%s', age < 0 ? '没有状态文件' : age + ' 秒前更新', rulesOn() ? '在' : '不在（网络已放开）'),
 		net0 ? sprintf('升级前：用到的射频没起来 %s，没用到的没起来 %s，孩子网桥 %s', nl(net0.down), nl(net0.other), nl(net0.br)) : '升级前：没记',
 		sprintf('现在：用到的射频没起来 %s，没用到的没起来 %s，孩子网桥 %s', nl(n.down), nl(n.other), nl(n.br)),
-		'装包退出码：' + (pkgRc == null ? '没装' : '' + pkgRc), ...map(tail, x => '装包输出：' + x),
+		...(length(steps) ? stepLines() : ['步骤：没走到下载']),
 		'—— 日志 ——',
 		...map(lastN(filter(split(sh('logread 2>/dev/null | tail -n 400'), '\n'), x => match(x, / doti(-[a-z]+)?(\[[0-9]+\])?: /)), 120), x => scrub(substr(x, 0, 240)))
 	];
@@ -674,184 +863,304 @@ function sceneUp() {
 	if (type(sc) != 'object' || sc.sent || (sc.n ?? 0) >= 3) return;
 	sc.n = (sc.n ?? 0) + 1;
 	const r = post('diag', sc.body);
-	if (r?.ok) { sc.sent = true; log('升级现场已上传（' + length(sc.body?.lines ?? []) + ' 行）'); }
+	// 云端暂停接收（stop）：不再传，和「已保存」分开记；没回包、回包不对：留着下次报到后再试
+	if (r?.stop) { sc.sent = true; sc.stop = true; log('云端暂停接收升级现场，这份不再传'); }
+	else if (r?.ok && r.saved != null) { sc.sent = true; log('升级现场已上传，云端保存 ' + r.saved + ' 行'); }
+	else if (r?.ok) { sc.sent = true; log('升级现场已上传（' + length(sc.body?.lines ?? []) + ' 行）'); }
+	else log('升级现场没传上（' + (r?.error ?? '连不上云端或回包不对') + '），下次报到后再试');
 	writeJson(F('scene.json'), sc);
 }
 
+// 坏版本名单：bad.json；写不上时先留在内存（badMem），回滚进等待时随升级状态记进 state.json 的 badTodo（重启后接着补），
+// 并随升级结果记进 last.json 的 badTodo，下次能写了再补进名单（badFlush）。
+// 判断「装坏过」四处都算，只认确切的版本号，不会连带挡住更高的修复版
+let badMem = [];
+function badFile() { const b = readJson(F('bad.json'), []); return type(b) == 'array' ? b : []; }
+function bad() {
+	const b = badFile(), lu = readJson(F('last.json'), null), st = readJson(F('state.json'), null);
+	for (let v in [...badMem, ...(type(lu?.badTodo) == 'array' ? lu.badTodo : []), ...(type(st?.badTodo) == 'array' ? st.badTodo : [])]) if (type(v) == 'string' && index(b, v) < 0) push(b, v);
+	return b;
+}
+function markBad(v) {
+	const b = badFile();
+	if (index(b, v) < 0) push(b, v);
+	if (writeJsonSafe(F('bad.json'), b)) { badMem = filter(badMem, x => x != v); return true; }
+	if (index(badMem, v) < 0) push(badMem, v);
+	uerr('step'); logErr('坏版本 ' + v + ' 没记进名单（闪存满或只读），先记在内存和升级结果里，之后再补');
+	return false;
+}
+function unmarkBad(v) { badMem = filter(badMem, x => x != v); const b = badFile(), i = index(b, v); if (i >= 0) { splice(b, i, 1); writeJsonSafe(F('bad.json'), b); } }
+// 写上了返回 true。成功收尾时写不上，调用方留着升级状态，下次收尾再记（不然这次结果补报不了）
 function result(prev, to, res, reason) {
-	writeJson(F('last.json'), { prev, to, result: res, reason: reason ?? '', at: now(), sent: false });
+	const rec = { prev, to, result: res, reason: reason ?? '', at: now(), sent: false, steps: map(steps, x => ({ s: x.s, ok: x.ok, ...(x.n > 1 ? { n: x.n } : {}), ...(x.rc != null ? { rc: x.rc } : {}), ...(x.d ? { d: x.d } : {}) })), ...(length(badMem) ? { badTodo: badMem } : {}) };
+	const ok = writeJsonSafe(F('last.json'), rec);
+	if (!ok) { uerr('step'); logErr('升级结果没写上（闪存满或只读）'); }
 	log(sprintf('升级 %s → %s：%s%s', prev, to, res, reason ? '（' + reason + '）' : ''));
 	if (res != 'ok') { try { sceneSave(prev, to, res, reason); sceneUp(); } catch (e) { log('升级现场没记上：' + e); } }
+	return ok;
 }
-
-function bad() { const b = readJson(F('bad.json'), []); return type(b) == 'array' ? b : []; }
-function markBad(v) { const b = bad(); if (index(b, v) < 0) push(b, v); writeJson(F('bad.json'), b); }
-function unmarkBad(v) { const b = bad(), i = index(b, v); if (i >= 0) { splice(b, i, 1); writeJson(F('bad.json'), b); } }
+// 上次没记进名单的坏版本：能写了就补上，再从升级结果里去掉
+function badFlush() {
+	const lu = readJson(F('last.json'), null);
+	if (type(lu?.badTodo) != 'array' || !length(lu.badTodo)) return;
+	const left = filter(lu.badTodo, v => type(v) == 'string' && !markBad(v));
+	if (length(left) == length(lu.badTodo)) return;
+	if (length(left)) lu.badTodo = left; else delete lu.badTodo;
+	if (writeJsonSafe(F('last.json'), lu)) log('补记了上次没写上的坏版本');
+}
 // 只是射频没起来（没有孩子网络、程序方面的问题）
 const wifiOnly = w => w && index(w, 'WiFi 没起来') == 0 && index(w, '；') < 0;
+// 旧版本安装包内存里没有、也下不下来（开机时外网可能还没通）：保持放开网络、留着升级状态，每 5 分钟再试，最多 12 次（约 1 小时）
+const RB_TRIES = 12, RB_GAP = 300;
+// 回滚进等待：没补进名单的坏版本随状态存下（重启后接着补）。状态存不上返回 false，调用方不再等、按不启动收尾
+function rbWait(st, why, msg) {
+	st.why = why; st.rbNext = now() + RB_GAP; st.steps = steps;
+	if (length(badMem)) st.badTodo = [...badMem]; else delete st.badTodo;
+	if (!savedState(st)) { logErr('回滚的等待状态没存上（闪存满或只读）'); return false; }
+	holdSet('rbwait', RB_GAP + 600);
+	log(msg);
+	return true;
+}
+// 回滚的最终结果：写不上就把结果留在升级状态里（done），下次收尾只补写结果，不再装一次
+function finalResult(prev, to, res, reason, st) {
+	if (result(prev, to, res, reason) || !st) return;
+	st.done = { res, reason }; st.rbNext = now() + RB_GAP; st.steps = steps;
+	if (length(badMem)) st.badTodo = [...badMem];
+	if (savedState(st)) { logErr('回滚结果没写上，留着升级状态，下次只补写结果'); return 'keep'; }
+}
+// 不启动管控收尾：旧版本没装回、装得不完整、暂停建不起来、等待状态存不上时，保持放开（停掉包脚本可能拉起来的主程序），
+// 暂停 1 天（只对现在装着的版本，到期由放开后恢复在暂停中再试运行，体检通过才恢复管控），记失败上报
+function noStart(prev, to, why, st) {
+	stepNote('放开网络', failOpen());
+	holdSet('fail', HOLD_FAIL, mainVersion());
+	return finalResult(prev, to, 'fail', why + '，没启动管控，' + openTxt(), st);
+}
 function rollback(prev, to, why, st) {
-	uerr('rollback');
-	markBad(to);
-	const source = curOk(prev) ? cur() : ramOk(st) ? ramPkg() : null;
-	if (!source) { failOpen(); result(prev, to, 'fail', why + '；没有可用的本地旧包（没有、版本不对或校验不对；内存副本重启后会丢失），没法回滚，已放开网络'); return; }
-	const t0 = now();
+	// 新版本根本没装上（版本号还是旧的，比如断电在装包前、包管理器一直被占）：不算新版本坏，不记坏版本，以后还能再装
+	// 装坏的两形态都记：包管理器装上了（installed != prev），或半装（文件被新版本覆盖、数据库还是旧的，mainVersion != prev）——
+	// 后者不记的话云端还会再推同版本、再半装坏一次；断电在装包前（两个都对）才是真的没装上，不记、以后还能再装
+	if (!st?.rbTry) { uerr('rollback'); if (installed() != prev || mainVersion() != prev) markBad(to); }
+	holdSet('rollback', HOLD_TRIAL);
 	fs.unlink(cfg.run + '/confirm');
-	failOpen();
+	stepNote('放开网络', failOpen());
 	// 装包失败时旧版本可能还完整：只重启并体检，不做危险的同版本重装。
+	// 断电也可能停在半装状态（文件被新版本覆盖、包管理器数据库还是旧的）：重装同版本是 no-op 修不了文件、
+	// 强制重装会撤用户网络（见 pkgInstall），半装记进坏版本名单（见下面的 markBad），等云端推更高修复版自愈。
 	const retained = installed() == prev;
+	// 装包超时被停掉、旧版本已经被动过：先保持放开，5 分钟后再回滚（等包管理器和它的子进程都停下），不在刚杀掉的后面马上装第二次
+	if (!retained && st?.pmTimeout && !st.rbTry) {
+		delete st.pmTimeout; st.rbTry = 1;
+		stepNote('等包管理器停下', true, { d: RB_GAP / 60 + ' 分钟后回滚' });
+		if (rbWait(st, why, sprintf('回滚：装包超时被停掉，%s，%d 分钟后再回滚', openTxt(), RB_GAP / 60))) return 'wait';
+		return noStart(prev, to, why + '；装包超时、等待状态存不上', st);
+	}
+	const source = retained ? null : oldPkg(prev, st);
+	if (!retained) stepNote('取旧版本安装包', !!source, source ? null : { d: '内存里没有、重新下载也没成功' });
+	if (!retained && !source) {
+		if (st && (st.rbTry ?? 0) < RB_TRIES) {
+			st.rbTry = (st.rbTry ?? 0) + 1;
+			if (rbWait(st, why, sprintf('回滚：旧版本 %s 的安装包下不下来，%s，%d 分钟后再试（第 %d 次）', prev, openTxt(), RB_GAP / 60, st.rbTry))) return 'wait';
+		}
+		// 坏版本还装着：暂停管控 1 天，只对这个版本有效（装上修复版就不再挡），期间看门狗、放开后恢复都不拉起它
+		return noStart(prev, to, why + '；旧版本安装包内存里没有、重新下载也没成功，没法回滚', st);
+	}
 	const restored = retained || pkgInstall(source, prev);
-	mainStart();
-	const w = restored ? health(prev, t0, st?.net0) : '旧版本安装失败';
+	if (retained) stepNote('装回旧版本', true, { d: '旧版本没动，未重装' }); else pkgStep('装回旧版本', restored);
+	// 装回旧版本也超时被停掉：不启动没装完的程序，保持放开，5 分钟后再回滚（内存里的旧包留着）
+	if (!restored && pkgTimeout && st && (st.rbTry ?? 0) < RB_TRIES) {
+		st.rbTry = (st.rbTry ?? 0) + 1;
+		if (rbWait(st, why, sprintf('回滚：装回旧版本超时被停掉，%s，%d 分钟后再试', openTxt(), RB_GAP / 60))) return 'wait';
+	}
+	// 启动前三样都要对：旧版本装上了（包管理器返回成功、版本号也对）、暂停管控建起来了；任何一样不对都不启动
+	if (!restored) return noStart(prev, to, why + '；' + (pkgTimeout ? '装回旧版本超时' : '装回旧版本失败'), st);
+	if (installed() != prev) return noStart(prev, to, why + '；装回旧版本后版本号不对（现在是 ' + (installed() || '?') + '）', st);
+	if (!holdSet('rollback', HOLD_TRIAL)) return noStart(prev, to, why + '；暂停管控的标记写不上', st);
+	stepNote('启动管控', mainStart() == 0);
+	const w = health(prev, st?.net0);
+	stepNote('回滚后体检', !w, w ? { d: w } : null);
 	if (retained) why += '；未重装原版本，仅尝试恢复服务';
 	// 回滚后只是 WiFi 还没起来：管控程序自己是好的，停掉它也救不了 WiFi，照常运行；
 	// 升级时也是 WiFi 的问题，就是这台路由器无线本身的问题、和新版本无关，不记坏版本（下次还能再升）
 	if (wifiOnly(w)) {
 		if (index(why, 'WiFi 没起来') >= 0) unmarkBad(to);
-		result(prev, to, 'rollback', why + '；回滚后' + w + '，管控照常运行');
-		return;
+		holdClear();
+		return finalResult(prev, to, 'rollback', why + '；回滚后' + w + '，管控照常运行', st);
 	}
-	if (w) failOpen();   // 回滚了还不正常：保持放开，等报到报上去（recover 过一阵再试着启动管控）
-	result(prev, to, w ? 'fail' : 'rollback', why + (w ? '；回滚后仍不正常：' + w + '，已放开网络' : ''));
+	// 回滚了还不正常：保持放开，等报到报上去。装着的已经是旧版本：放开后恢复过 30 分钟再试着启动；
+	// 半装（包管理器是旧的、文件已是新版本）：暂停 1 天，只对现在文件里的版本，到期在暂停中再试运行，不直接拉起
+	if (w) stepNote('放开网络', failOpen());
+	if (w && mainVersion() != prev) holdSet('fail', HOLD_FAIL, mainVersion()); else holdClear();
+	return finalResult(prev, to, w ? 'fail' : 'rollback', why + (w ? '；回滚后仍不正常：' + w + '，' + openTxt() : ''), st);
 }
 
 // ---------- 安装 ----------
-function haveCurrent() { return curOk(installed()); }
+// 这个目标该不该装：主程序的包、有这个包管理器格式的包、比已装的高（只往高版本升，不按云端降级；装坏了按记下的下载信息退回旧版本）、
+// 没记成坏版本、不低于云端给过的最低版本、不低于它自己声明的最低版本
+// whyNot 返回不该装的原因（该装返回空串）
+function whyNot(o) {
+	if (!o) return '升级信息验签不过';
+	if (o.pkg != PKG) return '不是主程序的包';
+	if (!pkgOf(o)) return '这个版本没有 ' + ext() + ' 包';
+	if (o.version == installed()) return '已经是目标版本，未重装；需要修复时请使用不同版本的修复包';
+	if (vcmp(o.version, installed()) < 0) return '比已装的版本低（只往高版本升）';
+	if (index(bad(), o.version) >= 0) return '这个版本之前装坏过';
+	if (vcmp(o.version, fs.readfile(F('floor')) ?? '0') < 0) return '低于最低版本';
+	if (o.minVersion && vcmp(o.version, o.minVersion) < 0) return '低于它自己给的最低版本 ' + o.minVersion;   // 所有安装入口都查（遗留、手动排进的待装也算）
+	return '';
+}
+function wanted(o) { return whyNot(o) == ''; }
+function haveCurrent() { return !!curInfo(); }
+// 调用前 pending.json 里是云端给的签名升级信息原样：装好后记成当前版本的下载信息
 function install(o) {
-	if (readJson(F('state.json'), null)) { log('上次升级尚未收尾，先不开始新的升级'); return; }
-	const prev = installed(), p = pkgOf(o);
+	if (fs.stat(F('state.json'))) { log('上次升级尚未收尾，先不开始新的升级'); return; }
+	stepsReset();
+	const w0 = whyNot(o);
+	if (w0) { log('不装 ' + o.version + '：' + w0); return; }
+	const prev = installed(), p = pkgOf(o), raw = readJson(F('pending.json'), null), rawCur = readJson(F('cur-info.json'), null);
 	if (o.version == prev) { log('已经是目标版本，未重装；需要修复时请使用不同版本的修复包'); return; }
 	if (!p) { log('这个版本没有 ' + ext() + ' 包，先不升级'); return; }
-	const need = 3 * p.size / 1024 + 64;
-	let free = freeKB();
+	const ci = curInfo(prev), op = ci ? pkgOf(ci) : null;
+	if (!op) { log('没有当前版本的下载信息，先不升级（升了没法回滚），等下次报到取回'); return; }
+	const need = 3 * p.size / 1024 + 64, free = freeKB();
 	if (free == null) { uerr('fail'); result(prev, o.version, 'fail', '无法确认闪存剩余空间'); return; }
-	if (free < need) {
-		log(sprintf('闪存不足：剩余 %.0f KB，需要 %.0f KB，先清理旧包', free, need));
-		fs.unlink(F('prev.' + ext()));
-		system('sync');
-		free = freeKB();
-		log(sprintf('清理旧包后：剩余 %s KB，需要 %.0f KB', free == null ? '未知' : '' + free, need));
-		if (free == null) { uerr('fail'); result(prev, o.version, 'fail', '清理旧包后无法确认闪存剩余空间'); return; }
-	}
-	const low = free < need;
-	if (!haveCurrent()) { log('本地没有当前版本的包，先不升级（升了没法回滚），等下次报到取回'); return; }
+	if (free < need) { uerr('fail'); result(prev, o.version, 'fail', sprintf('闪存空间不够：剩余 %.0f KB，需要 %.0f KB', free, need)); return; }
+	// 新旧两个安装包都放内存（/tmp）
+	const tmpFree = freeKB(cfg.tmp), mem = memoryKB(), room = 4096 + 2 * (p.size + op.size) / 1024;
+	if (tmpFree == null || mem == null || tmpFree < room || mem < room) { uerr('fail'); result(prev, o.version, 'fail', '临时目录或可用内存不够放新旧两个安装包'); return; }
 	const f = newFile();
-	if (low) {
-		const old = fs.stat(cur()), tmpFree = freeKB(cfg.tmp), mem = memoryKB();
-		const room = 4096 + (3 * p.size + 2 * old.size) / 1024;
-		if (tmpFree == null || mem == null || tmpFree < room || mem < room) {
-			uerr('fail'); result(prev, o.version, 'fail', '闪存空间不够，临时目录或可用内存不足以安全暂存回滚包'); return;
-		}
-	}
-	if (!download(o, f, p)) {
+	const gotNew = download(o, f, p), gotOld = gotNew && download(ci, ramPkg(), op);
+	stepNote('下载新版本', gotNew);
+	if (gotNew) stepNote('下载旧版本（回滚用）', gotOld);
+	if (!gotOld) {
+		fs.unlink(f); fs.unlink(ramPkg());
 		const d = readJson(F('dlfail.json'), {}), n = (d.ver == o.version ? d.n ?? 0 : 0) + 1;
-		if (n <= length(DL_RETRY)) { writeJson(F('dlfail.json'), { ver: o.version, n, next: now() + int(DL_RETRY[n - 1] * (0.7 + rnd() * 0.6)) }); log(sprintf('所有下载源都失败（第 %d 次），稍后再试', n)); return 'retry'; }
+		const what = gotNew ? '当前版本（回滚用）的安装包' : '新版本安装包';
+		if (n <= length(DL_RETRY)) { writeJson(F('dlfail.json'), { ver: o.version, n, next: now() + int(DL_RETRY[n - 1] * (0.7 + rnd() * 0.6)) }); log(sprintf('%s所有下载源都失败（第 %d 次），稍后再试', what, n)); return 'retry'; }
 		fs.unlink(F('dlfail.json'));
 		uerr('dl');
-		result(prev, o.version, 'fail', '所有下载源都失败或校验不对'); return;
+		result(prev, o.version, 'fail', what + '所有下载源都失败或校验不对'); return;
 	}
 	fs.unlink(F('dlfail.json'));
-	const t0 = now(), st = { prev, to: o.version, at: t0, phase: 'prepared', next: { size: p.size, sha256: p.sha256 } };
-	if (low) {
-		const size = fs.stat(cur())?.size, sha = sha256file(cur());
-		const tmpFree = freeKB(cfg.tmp), mem = memoryKB(), room = 4096 + (2 * p.size + 2 * (size ?? 0)) / 1024;
-		if (tmpFree == null || mem == null || tmpFree < room || mem < room) { fs.unlink(f); result(prev, o.version, 'fail', '下载后临时空间或可用内存不足，未释放回滚包'); return; }
-		if (!curOk(prev) || !size || !sha || system('cp ' + shq(cur()) + ' ' + shq(ramPkg())) != 0) {
-			fs.unlink(f); fs.unlink(ramPkg()); result(prev, o.version, 'fail', '无法暂存当前版本回滚包'); return;
-		}
-		st.ram = { version: prev, size, sha256: sha };
-		if (!ramOk(st)) { fs.unlink(f); fs.unlink(ramPkg()); result(prev, o.version, 'fail', '内存回滚包校验失败'); return; }
-	}
-	// 状态与内存副本均核对通过后，才允许释放闪存中的回滚包。
-	if (!savedState(st)) { uerr('fail'); fs.unlink(f); fs.unlink(ramPkg()); fs.unlink(F('state.json')); result(prev, o.version, 'fail', '写不了升级状态文件（闪存满或只读）'); return; }
-	if (low) {
-		system('sync');
-		fs.unlink(cur());
-		system('sync');
-		free = freeKB();
-		log(sprintf('暂存当前包后：剩余 %s KB，需要 %.0f KB', free == null ? '未知' : '' + free, need));
-		if (free == null || free < need) {
-			const back = restoreRam(st);
-			if (back) fs.unlink(F('state.json'));
-			fs.unlink(f); uerr('fail'); result(prev, o.version, 'fail', '暂存回滚包后闪存空间仍不足或无法确认' + (back ? '' : '；回滚包待恢复到闪存')); return;
-		}
-		log('闪存空间不足，回滚包已校验并暂存到内存；中途断电会丢失该副本');
-	}
+	// 旧版本的签名下载信息（cur）也存进状态：成功收尾途中断电、cur-info 已换成新版本时，回滚还能按它下载旧版本
+	const t0 = now(), st = { prev, to: o.version, at: t0, phase: 'installing', ram: { version: prev, size: op.size, sha256: op.sha256 }, ...(type(raw) == 'object' ? { tgt: raw } : {}), ...(type(rawCur) == 'object' ? { cur: rawCur } : {}) };
 	st.net0 = net0 = netState();
 	if (length(st.net0.down) || length(st.net0.other)) log('升级前就没起来的射频：' + join('、', [...st.net0.down, ...st.net0.other]) + '（体检不看它们）');
-	st.phase = 'installing';
-	if (!savedState(st)) {
-		if (restoreRam(st)) fs.unlink(F('state.json'));
-		fs.unlink(f); result(prev, o.version, 'fail', '无法记录安装阶段，未开始安装'); return;
-	}
+	if (!savedState(st)) { uerr('fail'); fs.unlink(f); fs.unlink(ramPkg()); fs.unlink(F('state.json')); result(prev, o.version, 'fail', '写不了升级状态文件（闪存满或只读）'); return; }
 	system('sync');
+	// 暂停标记是开始升级的前提：写不上（闪存满、只读）就不动现网，旧版本照常运行
+	if (!holdSet('upgrade', HOLD_TRIAL)) { uerr('fail'); fs.unlink(f); fs.unlink(ramPkg()); fs.unlink(F('state.json')); result(prev, o.version, 'fail', '暂停管控的标记写不上（闪存满或只读），不开始升级，旧版本照常运行'); return; }
 	fs.unlink(cfg.run + '/confirm');
 	log(sprintf('开始升级 %s → %s（先停管控、放开网络）', prev, o.version));
-	failOpen();
+	stepNote('放开网络', failOpen());
 	const added = pkgInstall(f, o.version);
-	mainStart();
-	const why = added ? health(o.version, t0, st.net0) : '软件包安装失败';
-	if (why) {
-		rollback(prev, o.version, why, st);
-		if (restoreRam(st)) fs.unlink(F('state.json'));
-	} else {
-		if (low) keepPkg(f, o.version, p.sha256);
-		else keepNew(f, o.version);
-		result(prev, o.version, 'ok');
-		if (!low || curOk(o.version)) { if (low) system('sync'); fs.unlink(ramPkg()); fs.unlink(F('state.json')); }
+	pkgStep('安装新版本', added);
+	if (!added && pkgTimeout) st.pmTimeout = true;
+	// 装包没成功：不启动（装了一半的程序不进试运行），直接回滚；装上了先续暂停（装包可能很久），续不上也不启动新版本
+	let why = added ? '' : pkgTimeout ? '软件包安装超时' : '软件包安装失败';
+	if (added && !holdSet('upgrade', HOLD_TRIAL)) why = '暂停管控的标记写不上，不启动新版本';
+	if (!why) {
+		stepNote('启动管控', mainStart() == 0);
+		why = health(o.version, st.net0);
+		stepNote('体检', !why, why ? { d: why } : null);
 	}
-	if (!fs.stat(F('state.json'))) fs.unlink(f);
+	if (why) { if (index(['wait', 'keep'], rollback(prev, o.version, why, st)) >= 0) { fs.unlink(f); return; } }
+	// 先记结果再换下载信息：中途断电时收尾还能按旧版本信息回滚；结果写不上就留着升级状态，下次收尾再记、再补报
+	else if (!result(prev, o.version, 'ok')) { holdClear(); fs.unlink(f); fs.unlink(ramPkg()); logErr('升级结果没写上，留着升级状态，下次收尾再记'); return; }
+	else { saveCurInfo(st.tgt); holdClear(); }
+	fs.unlink(f); fs.unlink(ramPkg()); fs.unlink(F('state.json'));
 }
 // 断电收尾
-function finishPending() {
-	const st = readJson(F('state.json'), null);
-	if (!st) return;
-	log(sprintf('上次升级 %s → %s 没收尾，先体检', st.prev, st.to));
-	net0 = st.net0;
-	if (st.phase == 'prepared' && installed() == st.prev) {
-		const back = restoreRam(st);
-		if (!back) failOpen();
-		result(st.prev, st.to, 'fail', '升级准备阶段中断' + (back ? '，旧版本未开始替换' : '，内存回滚包丢失或无法恢复，已放开网络'));
-		if (back || !ramOk(st)) { fs.unlink(F('state.json')); fs.unlink(newFile()); }
+// 升级状态文件坏了：不知道从哪个版本升到哪个版本，不能当成没在升级、也不能清了再装。看现在装着的版本：
+// 试运行体检通过就照常运行；不过就放开网络、暂停管控（只对这个版本），记失败上报，等修复版
+function badState() {
+	const v = installed();
+	log('升级状态文件坏了：先体检现在装着的 ' + v);
+	if (!holdSet('upgrade', HOLD_TRIAL)) {
+		failOpen();
+		result('?', v, 'fail', '升级状态文件坏了，暂停管控的标记也写不上，没启动管控，' + openTxt());
 		return;
 	}
-	const why = health(st.to, st.at, st.net0);
-	if (why) {
-		rollback(st.prev, st.to, '上次没装完：' + why, st);
-		if (restoreRam(st) || !ramOk(st)) fs.unlink(F('state.json'));
+	mainStart();
+	const why = health(v, netState());
+	if (!why) { holdClear(); log('升级状态文件坏了，现在装着的 ' + v + ' 体检正常，照常运行'); return; }
+	failOpen();
+	holdSet('fail', HOLD_FAIL, mainVersion());
+	result('?', v, 'fail', '升级状态文件坏了，现在装着的版本体检不过（' + why + '），不知道该回滚到哪个版本，' + openTxt());
+}
+// 升级状态的必需字段：从哪个版本到哪个版本（各版本升级程序写的都有）
+const stOk = o => isVer(o.prev) && isVer(o.to);
+function finishPending() {
+	badFlush();
+	const st = readKey(F('state.json'), stOk);
+	if (!st) { if (badSeen[F('state.json')]) { delete badSeen[F('state.json')]; stepsReset(); badState(); dropOldPkgs(); } return; }
+	stepsReset();
+	if (type(st.steps) == 'array') for (let x in st.steps) if (type(x) == 'object') stepNote(x.s, x.ok, { ...(x.n > 1 ? { n: x.n } : {}), ...(x.rc != null ? { rc: x.rc } : {}), ...(x.d ? { d: x.d } : {}), ...(x.tail ? { tail: x.tail } : {}) });   // 进等待前那一轮的步骤接着记
+	stepNote('开机收尾', true, { d: st.done ? '补写回滚结果' : st.rbTry ? '回滚等旧版本安装包（第 ' + st.rbTry + ' 次）' : st.phase ?? '' });
+	net0 = st.net0;
+	// 进等待前没补进名单的坏版本：接着补（写不上的留在内存，随这次的结果记进 last.json）
+	if (type(st.badTodo) == 'array') for (let v in st.badTodo) if (type(v) == 'string') { if (index(badMem, v) < 0) push(badMem, v); markBad(v); }
+	if (type(st.done) == 'object') {   // 回滚已经做完、只是结果没写上：只补写结果
+		if (!result(st.prev, st.to, st.done.res, st.done.reason)) { st.rbNext = now() + RB_GAP; savedState(st); return; }
+	} else if (st.rbTry) {   // 回滚在等旧版本安装包：到点再试，不重新体检；等的时候暂停管控（重启过、过了有效期就续上）
+		// 下次重试时间离现在比一个间隔还远（时间往回调过）：按现在重算，不会一直等下去
+		if ((st.rbNext ?? 0) - now() > RB_GAP) { st.rbNext = now() + RB_GAP; savedState(st); log('回滚重试时间不对（系统时间改过），按现在重算'); }
+		if (now() < (st.rbNext ?? 0)) { if (!holdOn()) holdSet('rbwait', st.rbNext - now() + 600); return; }
+		if (index(['wait', 'keep'], rollback(st.prev, st.to, st.why ?? '新版本有问题', st)) >= 0) return;
+	} else if (st.phase == 'prepared' && installed() == st.prev) {
+		log(sprintf('上次升级 %s → %s 没收尾，先体检', st.prev, st.to));
+		result(st.prev, st.to, 'fail', '升级准备阶段中断，旧版本未开始替换');
 	} else {
-		if (fs.stat(newFile()) && st.next && (fs.stat(newFile()).size != st.next.size || sha256file(newFile()) != st.next.sha256)) { fs.unlink(newFile()); log('收尾时下载包校验不对，等下次报到补齐缓存'); }
-		if (fs.stat(newFile())) {
-			if (st.ram) keepPkg(newFile(), st.to, sha256file(newFile()));
-			else keepNew(newFile(), st.to);
-		}
-		result(st.prev, st.to, 'ok');
-		// 重启后下载包和回滚包可能都丢失；健康的新版本由下次报到补齐缓存。
-		if (!st.ram || curOk(st.to) || !fs.stat(newFile())) { if (st.ram) system('sync'); fs.unlink(ramPkg()); fs.unlink(F('state.json')); }
+		log(sprintf('上次升级 %s → %s 没收尾，先体检', st.prev, st.to));
+		// 开机时主程序可能已经下发了规则：见到暂停就自己撤掉、只试运行；暂停标记写不上就不体检，按装坏回滚（回滚里也建不起暂停就不启动）
+		const why = holdSet('upgrade', HOLD_TRIAL) ? health(st.to, st.net0) : '暂停管控的标记写不上';
+		stepNote('体检', !why, why ? { d: why } : null);
+		if (why) { if (index(['wait', 'keep'], rollback(st.prev, st.to, '上次没装完：' + why, st)) >= 0) return; }
+		else if (!result(st.prev, st.to, 'ok')) { holdClear(); logErr('升级结果没写上，留着升级状态，下次收尾再记'); return; }
+		else { saveCurInfo(st.tgt); holdClear(); }
 	}
-	if (!fs.stat(F('state.json'))) fs.unlink(newFile());
+	fs.unlink(newFile()); fs.unlink(ramPkg()); fs.unlink(F('state.json'));
+	// 这次升级的目标已有结果（成功、回滚或失败）：同一目标的待装就此作废，不再拿它装第二次；云端还给、又没记坏的，下次报到重新排
+	const pd = signed(readKey(F('pending.json')));
+	if (pd && pd.version == st.to) fs.unlink(F('pending.json'));
+	dropOldPkgs();
 }
 
 function inWindow() { const lt = localtime(now()); return lt.hour >= 2 && lt.hour < 6; }
-// 处理云端给的目标版本
-// later：同一回包里还有升级程序新副本要换时先不装（先换升级程序，主程序由新副本装），只排进待装
-function plan(target, later) {
+// 处理云端给的目标版本：只记成待装（和最低版本），装不装由 tryPending 决定
+function plan(target) {
 	const o = signed(target);
 	if (!o || o.pkg != PKG) return;
 	const floor = fs.readfile(F('floor')) ?? '0';
-	if (o.minVersion && vcmp(o.minVersion, floor) > 0) fs.writefile(F('floor'), o.minVersion);
-	// 只往高版本升，不按云端降级（出了问题发更高的修复版；新版本装坏了由本地的回滚包退回）
-	if (vcmp(o.version, installed()) <= 0 || index(bad(), o.version) >= 0 || vcmp(o.version, fs.readfile(F('floor')) ?? '0') < 0) { fs.unlink(F('pending.json')); return; }
-	writeJson(F('pending.json'), target);
-	if (!later && (o.urgent === true || inWindow())) { if (install(o) != 'retry') fs.unlink(F('pending.json')); }
+	// 目标比它自己给的最低版本还低：内容矛盾，不接；最低版本记不上：这次任务不接（不然低于最低版本的也可能装上）
+	if (o.minVersion && vcmp(o.version, o.minVersion) < 0) { fs.unlink(F('pending.json')); logErr(sprintf('云端给的 %s 低于它自己给的最低版本 %s，不接', o.version, o.minVersion)); return; }
+	if (o.minVersion && vcmp(o.minVersion, floor) > 0 && !writeSafe(F('floor'), o.minVersion)) { fs.unlink(F('pending.json')); uerr('step'); logErr('最低版本 ' + o.minVersion + ' 没记上（闪存满或只读），这次不接'); return; }
+	const w = whyNot(o);
+	if (w) { fs.unlink(F('pending.json')); if (o.version != installed()) log(sprintf('云端给的 %s 先不升级：%s', o.version, w)); return; }
+	if (!writeJsonSafe(F('pending.json'), target)) { fs.unlink(F('pending.json')); uerr('step'); logErr('待装的 ' + o.version + ' 没记上（闪存满或只读），下次报到再排'); }
 }
-// 取回当前版本的包（回滚用）
+// 唯一的安装入口（调用方拿着锁）：有没收尾的升级先不装；重读待装、统一核对，不该装的丢掉；
+// 下载失败后的等待所有入口共用；now = 马上检查升级 / 命令行装：可以不等凌晨窗口，但不跳过下载失败的等待
+function tryPending(now_) {
+	const p = readKey(F('pending.json'));
+	if (!p) return;
+	if (fs.stat(F('state.json'))) return log('上次升级尚未收尾，先不开始新的升级');
+	const o = signed(p);
+	const w = whyNot(o);
+	if (w) { fs.unlink(F('pending.json')); log((o ? '待装的 ' + o.version + ' 不装：' : '待装的不装：') + w); return; }
+	const d = readJson(F('dlfail.json'), null);
+	// 等的时间超过最长的退避（时间往回调过）：不再等
+	if (type(d) == 'object' && d.ver == o.version && now() < (d.next ?? 0) && d.next - now() <= DL_RETRY[length(DL_RETRY) - 1] * 1.3) return logDebug(sprintf('待装 %s：下载失败后等到 %d 再试', o.version, d.next));
+	if (!now_ && o.urgent !== true && !inWindow()) return;
+	if (install(o) != 'retry') fs.unlink(F('pending.json'));
+}
+// 记下当前版本的下载信息（回滚时按它下载旧版本）
 function keepCurrent(c) {
-	const o = signed(c), p = o ? pkgOf(o) : null;
-	if (!o || o.pkg != PKG || !p || o.version != installed() || haveCurrent()) return;
-	const f = cfg.tmp + '/doti-cur.' + ext();
-	if (!download(o, f, p)) { log('取当前版本的包失败'); return; }
-	keepPkg(f, o.version, p.sha256); fs.unlink(f);
-	if (haveCurrent()) log('已取回当前版本的包（回滚用）');
+	const o = signed(c);
+	if (!o || o.pkg != PKG || !pkgOf(o) || o.version != installed() || haveCurrent()) return;
+	// 升级没收尾（回滚还在等旧版本安装包）时装着的是新版本：这时记它的下载信息会把回滚要用的旧版本信息盖掉
+	if (fs.stat(F('state.json'))) return;
+	saveCurInfo(c);
+	log('已记下当前版本的下载信息（回滚用）');
 }
 
 // ---------- 自己的两份副本 ----------
@@ -861,12 +1170,21 @@ function selfUpdate(u) {
 	// 只往高版本换，不自动降级：云端发布的升级程序比自己旧时（测试装了新版、发布退回旧版）不换，免得缺 usign 的系统被换回没有自带验签的版本、从此升不上来。
 	// 新副本起不来由启动器换回旧副本；新版本有问题就发更高的修复版
 	if (!o || o.pkg != UPKG || vcmp(o.version, VERSION) <= 0) return false;
+	// 上次换上这个版本没起来、被换回了现在这份：同一版本先不再换（不然每次报到都下载、切换、再被换回）
+	const last = readJson(F('selfup.json'), null);
+	// 只挡 7 天：退回出厂副本也可能是别的原因（主程序看升级程序久不报到会删 active），不能永远不换
+	if (last?.to == o.version && last.to != VERSION && now() - (last.at ?? 0) < 7 * 86400) { logDebug('升级程序 ' + o.version + ' 上次换上去没起来，7 天内不再换'); return false; }
 	const act = trim(fs.readfile(F('active')) ?? ''), other = act == 'a' ? 'b' : 'a';
 	fs.mkdir(slotDir(other), 0700);
 	const f = slotDir(other) + '/doti-update.uc';
+	// 往以前记过「起不来」的槽里放新副本：那条记录说的是旧内容，清掉（不然新副本起不来时会直接退回出厂副本）
+	if (trim(fs.readfile(F('bad-slot')) ?? '') == other) fs.unlink(F('bad-slot'));
 	if (!download(o, f)) { uerr('self'); log('取升级程序新副本失败'); return false; }
 	if (system(sprintf('%s -S %s selftest >/dev/null 2>&1', cfg.ucode, shq(f))) != 0) { fs.unlink(f); uerr('self'); log('升级程序新副本自检不过，不用'); return false; }
-	fs.writefile(F('active.tmp'), other); fs.rename(F('active.tmp'), F('active'));
+	// 切槽后核对 active 确实指向新副本：写不上就不切（删掉新副本），也不记「重启生效」
+	if (!writeSafe(F('active'), other) || trim(fs.readfile(F('active')) ?? '') != other) {
+		fs.unlink(f); if (act) writeSafe(F('active'), act); else fs.unlink(F('active')); uerr('self'); logErr('升级程序新副本切换没写上（闪存满或只读），不换'); return false;
+	}
 	// 换副本的结果下次报到时报（新副本起来了就是成功；起不来被启动器换回旧副本，旧副本报失败）
 	writeJson(F('selfup.json'), { 'from': VERSION, to: o.version, at: now(), sent: false });
 	log(sprintf('升级程序 %s → %s，重启生效', VERSION, o.version));
@@ -899,7 +1217,7 @@ function inbox(r) {
 	fs.writefile(cfg.run + '/gen.tmp', '' + g); fs.rename(cfg.run + '/gen.tmp', cfg.run + '/gen');
 }
 
-// 心跳（DSN 270）：和升级直接相关、格式定下来不再变的几项——主程序的数据包多久没更新（-1 = 没有）、看门狗今天放开网络 / 重启管控几次、自己出的错
+// 心跳：和升级直接相关、格式定下来不再变的几项——主程序的数据包多久没更新（-1 = 没有）、看门狗今天放开网络 / 重启管控几次、自己出的错
 const REPORT_MAX = 16384;
 function heartbeat() {
 	const rs = fs.stat(cfg.run + '/report.json'), w = readJson(cfg.run + '/watchdog.json', null), ue = readJson(F('uerr.json'), null);
@@ -924,7 +1242,7 @@ function checkin() {
 	try { hb = heartbeat(); } catch (e) { hb = null; }
 	try { rp = report(); } catch (e) { rp = {}; }
 	const su = selfResult();
-	// 业务数据（绑定、孩子网络、服务期、系统环境、绑定前诊断、每天计数、运行错误）都在主程序的数据包里（DSN 270）
+	// 业务数据（绑定、孩子网络、服务期、系统环境、绑定前诊断、每天计数、运行错误）都在主程序的数据包里
 	const r = post('checkin', { version: installed(), updater: VERSION, lastUpgrade: last && !last.sent ? { 'from': last.prev, to: last.to, result: last.result, reason: last.reason, at: last.at } : null,
 		...(su ? { lastUpgradeSelf: su } : {}), haveCurrent: haveCurrent(), ...(hb ? { hb } : {}), ...rp });
 	lastErr = r?.error ?? null;
@@ -943,15 +1261,26 @@ function checkin() {
 }
 
 // 报到并处理回包
-function checkinAndAct() {
+// now_：马上检查升级的新请求（拿到新版本立即装，不等凌晨窗口）
+// 这个进程是不是常驻进程：常驻报到时当场换副本；单独报到（doti-update checkin）换不了副本，要交接给常驻
+let inDaemon = false;
+function checkinAndAct(now_) {
 	if (!lock()) return null;
 	fs.mkdir(cfg.dir, 0700);
 	finishPending();
+	dropOldPkgs();
 	const r = checkin();
 	if (r) {
 		try { sceneUp(); } catch (e) {}
 		if (r.current) keepCurrent(r.current);
-		if (r.target) plan(r.target, !!r.updater); else fs.unlink(F('pending.json'));
+		if (r.target) plan(r.target); else fs.unlink(F('pending.json'));
+		// 同一回包里还有升级程序新副本要换：先不装（先换升级程序，主程序由新副本装）。
+		// 单独报到（主程序新版本第一次自检后让升级程序报一次）换不了副本：把这次的新副本连同它对应的待装版本交接给常驻进程，
+		// 常驻装待装前先换、只用一次。每次报到先废掉旧交接；写不上就不交接（常驻按原规则装主程序），不会拿旧回包的副本去换
+		fs.unlink(F('updoffer.json'));
+		const pd = !inDaemon && r.updater ? signed(readKey(F('pending.json'))) : null;
+		if (pd && !writeJsonSafe(F('updoffer.json'), { u: r.updater, ver: pd.version })) { fs.unlink(F('updoffer.json')); logErr('升级程序新副本的交接没写上，主程序照原规则装'); }
+		if (!r.updater) tryPending(now_);
 	}
 	unlock();
 	return r;
@@ -960,17 +1289,23 @@ function checkinAndAct() {
 // 常驻进程
 // 看门狗：限速规则还在、管控程序的状态 10 分钟（按开机时长算，不怕校时跳变）没更新 → 卡住了：放开网络，再重启管控（一天最多 3 次，
 // 再卡就一直放开，等报到报上去、发新版本修）。记录放内存（/tmp/doti/watchdog.json），重启路由器就清零
+// 暂停管控期间不重启、不计卡住；规则表又出现了（被别的程序或不认暂停的主程序建回来）就再删掉
 const WD_STALE = 600, WD_RESTARTS = 3;
 function watchdog() {
+	const h = holdOn();
+	if (h) {
+		if (rulesOn()) { logWarn('暂停管控期间（' + (HOLD_WHY[h.why] ?? h.why) + '）规则表又出现了，再删掉'); dropTables(); }
+		return !h.due;   // 到期的回滚不了：交给放开后恢复再试运行
+	}
 	const f = cfg.run + '/watchdog.json', r0 = readJson(f, null), w = type(r0) == 'object' ? r0 : {}, up = uptime(), m = mtime(cfg.run + '/status.json'), day = today(now());
-	if (w.day != day) { w.day = day; w.n = 0; w.o = 0; }
+	if (w.day != day) { w.day = day; w.n = 0; w.o = 0; w.r = 0; }
 	// 规则在、状态文件一直没有（主程序建了表、写第一份状态前卡住）也算卡住：从看到这样起算 10 分钟
 	if (!rulesOn()) { w.m = m; w.since = up; writeJson(f, w); return; }
 	if (m != w.m) { w.m = m; w.since = up; writeJson(f, w); return; }
 	if (up - (w.since ?? up) < WD_STALE) { writeJson(f, w); return; }
 	failOpen();
 	w.o = (w.o ?? 0) + 1;   // 今天放开网络几次（随心跳报）
-	log(sprintf('管控程序 %d 分钟没动静，已停管控、放开网络', int((up - w.since) / 60)));
+	log(sprintf('管控程序 %d 分钟没动静，已停管控，%s', int((up - w.since) / 60), openTxt()));
 	w.since = up;
 	// 先写再重启：主程序启动时看这里的次数，分清是看门狗重启（卡住）还是自己崩溃
 	if (w.n < WD_RESTARTS) { w.n++; writeJson(f, w); mainStart(); log(sprintf('重启管控（今天第 %d 次）', w.n)); }
@@ -983,13 +1318,6 @@ function watchdog() {
 const nowFlag = () => trim(fs.readfile(cfg.run + '/upd.now') ?? '');
 const nowSeen = () => '' + (readJson(F('updnow.json'), null)?.v ?? '');
 const nowWanted = () => { const v = nowFlag(); return v != '' && v != nowSeen(); };
-function installPending() {
-	const p = readJson(F('pending.json'), null);
-	if (!p || !lock()) return;
-	const o = signed(p);
-	if (!o || install(o) != 'retry') fs.unlink(F('pending.json'));
-	unlock();
-}
 
 // 装好后的报到节奏（按装好多久）：5、15、30 分钟各一次；第 1 天每小时；第 2–7 天每 2 小时；第 2 周每 6 小时；
 // 之后只有每天凌晨那次（另算，一直都在）。间隔加 ±10% 随机。装好的时间记在 installed-at（{ id, at }），身份变了（重装、解除绑定）从头算；
@@ -1045,19 +1373,51 @@ function guard(name, fn) {
 }
 
 // 放开网络后自己恢复：升级失败、回滚也不正常时会停掉管控、删掉规则，看门狗只管「规则还在却卡住」，管不到这种情况，
-// 以前要重启路由器才恢复。管控服务是启用的（卸载、手动禁用的不管）、没在升级、规则不在、状态 30 分钟没更新、开机超过 30 分钟
-// → 重新启动管控，一天最多 3 次，两次至少隔 30 分钟。记录放内存（/tmp/doti/recover.json），重启路由器就清零
-const RC_WAIT = 1800, RC_MAX = 3;
+// 以前要重启路由器才恢复。管控服务是启用的（卸载、手动禁用的不管）、没在升级、没暂停管控、规则不在、放开已超过 30 分钟
+// （从放开时算；没有放开记录的按开机时长）、状态 30 分钟没更新 → 重新启动管控。和看门狗共用每天 3 次的重启额度
+// （watchdog.json 的 n；r 是其中放开后恢复的次数），两次至少隔 30 分钟（按开机时长）。记录放内存，重启路由器就清零。
+// 回滚不了的暂停到期了（装着的还是那个坏版本）先处理：不看规则和状态（暂停中主程序照常写状态），不直接恢复管控，
+// 只让它在暂停中再试运行一次，体检通过才解除；不过就继续放开、再暂停 1 天。暂停标记写不上就不启动
+const RC_WAIT = 1800;
+// 占一次重启额度：今天已满或离上次不到 30 分钟返回 null
+function rcTake(up, t) {
+	const f = cfg.run + '/watchdog.json', r0 = readJson(f, null), w = type(r0) == 'object' ? r0 : {}, day = today(t);
+	if (w.day != day) { w.day = day; w.n = 0; w.o = 0; w.r = 0; }
+	const ra = isNum(w.ra) && w.ra <= up ? w.ra : null;
+	if ((w.n ?? 0) >= WD_RESTARTS || (ra != null && up - ra < RC_WAIT)) {
+		logDebug(sprintf('放开后恢复：今天已经 %d 次（含看门狗重启）/ 上次 %s，不动', w.n ?? 0, ra != null ? int(up - ra) + ' 秒前' : '没有'));
+		return null;
+	}
+	w.n = (w.n ?? 0) + 1; w.r = (w.r ?? 0) + 1; w.ra = up; writeJson(f, w);
+	return w;
+}
 function recover() {
-	if (fs.stat(F('state.json')) || rulesOn() || uptime() < RC_WAIT) return;
-	if (system(sprintf('%s enabled >/dev/null 2>&1', shq(cfg.initd))) != 0) return;
+	if (fs.stat(F('state.json'))) return logDebug('放开后恢复：正在升级（state.json 在），不动');
+	const hf = holdOn(), enabled = () => system(sprintf('%s enabled >/dev/null 2>&1', shq(cfg.initd))) == 0;
+	const up = uptime(), op = readJson(cfg.run + '/open.json', null), since = isNum(op?.up) && op.up <= up ? op.up : 0;
+	if (hf?.due) {
+		if (up - since < RC_WAIT) return logDebug(sprintf('放开后恢复：回滚不了的暂停到期了，%s %d 秒，不到 %d 秒不试运行', since ? '放开才' : '刚开机', up - since, RC_WAIT));
+		if (!enabled()) return logDebug('放开后恢复：管控服务没启用（家长停用或卸载中），回滚不了的暂停到期了也不试运行');
+		const w = rcTake(up, now()), v = mainVersion();
+		if (!w || !lock()) return;
+		log(sprintf('回滚不了的暂停到期了：让 %s 在暂停中再试运行一次，体检通过才恢复管控（今天第 %d 次，含看门狗重启）', v, w.n));
+		if (holdSet('retry', HOLD_TRIAL, v)) {
+			stepsReset(); mainStart();
+			const why = health(v, netState());
+			if (!why) { holdClear(); log('再试运行体检通过，恢复管控'); }
+			else { failOpen(); holdSet('fail', HOLD_FAIL, v); log('再试运行还是不过（' + why + '），继续放开，再暂停 1 天'); }
+		}
+		unlock();
+		return;
+	}
+	if (rulesOn()) return;   // 规则在：正常管控中，最常见，不记
+	if (up - since < RC_WAIT) return logDebug(sprintf('放开后恢复：%s %d 秒，不到 %d 秒不动', since ? '放开才' : '刚开机', up - since, RC_WAIT));
+	if (!enabled()) return logDebug('放开后恢复：管控服务没启用（家长停用或卸载中），不动');
 	const t = now(), m = mtime(cfg.run + '/status.json');
-	if (m && t - m < RC_WAIT) return;
-	const f = cfg.run + '/recover.json', r0 = readJson(f, null), w = type(r0) == 'object' ? r0 : {}, day = today(t);
-	if (w.day != day) { w.day = day; w.n = 0; }
-	if (w.n >= RC_MAX || t - (w.at ?? 0) < RC_WAIT) return;
-	w.n++; w.at = t; writeJson(f, w);
-	log(sprintf('管控停着、规则不在已超过 %d 分钟，重新启动管控（今天第 %d 次）', int(RC_WAIT / 60), w.n));
+	if (m && t - m < RC_WAIT) return logDebug(sprintf('放开后恢复：状态 %d 秒前还在更新，不动', t - m));
+	const w = rcTake(up, t);
+	if (!w) return;
+	log(sprintf('管控停着、规则不在已超过 %d 分钟，重新启动管控（今天第 %d 次，含看门狗重启）', int(RC_WAIT / 60), w.n));
 	mainStart();
 }
 // 2.2.1 及以前：射频本来就起不来的路由器，回滚后也判「WiFi 没起来」，把好好的新版本记成坏版本、再也不升。改了体检后撤掉这种记录
@@ -1070,8 +1430,9 @@ function forgiveWifi() {
 }
 
 function daemon() {
+	inDaemon = true;
 	fs.mkdir(cfg.dir, 0700);
-	if (lock()) { finishPending(); unlock(); }
+	if (lock()) { guard('收尾上次升级', finishPending); if (held) unlock(); }
 	guard('撤坏版本记录', forgiveWifi);
 	const ck = readJson(F('checkin.json'), null);
 	let fails = 0, retryAt = 0, okDay = '';
@@ -1093,9 +1454,9 @@ function daemon() {
 		const want = nowWanted(), flag = want ? nowFlag() : '';
 		const age = guard('装好时间', () => installAge(id.id ?? ''));
 		const daily = c?.day != today(t) && okDay != today(t) && sec >= slot(id.id ?? '') && sec < 6 * 3600;
-		const due = id.registered && ((catchUp && t >= catchUp) || (retryAt && t >= retryAt) || (want && !retryAt) || (!retryAt && (daily || rampDue(age))));
+		const due = id.registered && ((catchUp && t >= catchUp && !retryAt) || (retryAt && t >= retryAt) || (want && !retryAt) || (!retryAt && (daily || rampDue(age))));
 		if (due) {
-			const r = guard('报到', checkinAndAct);
+			const r = guard('报到', () => checkinAndAct(want));
 			if (r) {
 				fails = 0; retryAt = 0; catchUp = 0; okDay = today(t);
 				ramp.last = age; ramp.jit = 0.9 + rnd() * 0.2;
@@ -1109,7 +1470,8 @@ function daemon() {
 					return 0;
 				}
 				if (want) { writeJson(F('updnow.json'), { v: flag, at: t }); log('马上检查升级：已报到' + (r.target || r.updater ? '，有新版本，马上装' : '，没有新版本')); }
-				if (want && fs.stat(F('pending.json'))) guard('安装', installPending);
+				// 有升级程序新副本时这次报到没装主程序（先换副本）；新副本没换成（换过、起不来）就在这里接着装
+				if (want && r.updater && fs.stat(F('pending.json')) && lock()) { guard('安装', () => tryPending(true)); if (held) unlock(); }
 			}
 			// 报得太勤（刚报过不到 60 秒，比如马上检查升级时刚换了升级程序）：65 秒后再报，不算失败、不退避
 			else if (lastErr == 'LIMIT') retryAt = t + 65;
@@ -1122,18 +1484,18 @@ function daemon() {
 				}
 			}
 		}
-		// 待装的只在今天报到过之后装：报到时云端不再给（叫停了）会清掉待装，白天领的任务不会在凌晨抢在当天报到前装上
-		else if (fs.stat(F('pending.json')) && c?.day == today(t) && t >= (readJson(F('dlfail.json'), null)?.next ?? 0)) guard('安装', () => {
-			const p = readJson(F('pending.json'), null);
-			let urgent = false;
-			try { urgent = json(p?.info ?? '{}')?.urgent === true; } catch (e) {}
-			if ((urgent || inWindow()) && lock()) {
-				const o = signed(p);
-				if (!o || install(o) != 'retry') fs.unlink(F('pending.json'));
-				unlock();
-			}
-		});
-		if (!fs.stat(cfg.tmp + '/doti-updater.lock')) { if (!guard('看门狗', watchdog)) guard('放开后恢复', recover); }   // 升级、回滚时不看（那时本来就停着）
+		// 待装的只在今天报到过之后装：报到时云端不再给（叫停了）会清掉待装，白天领的任务不会在凌晨抢在当天报到前装上。
+		// 单独报到交接来的升级程序新副本（updoffer.json，对应的待装版本要对得上）：先换副本、退出由 procd 拉起，主程序由新副本装。
+		// 交接只用一次（读到就删）：换不成（不比自己新、上次换上没起来、下载或自检不过）照常装，不每圈重试，不让升级程序的问题挡住主程序
+		else if (fs.stat(F('pending.json')) && c?.day == today(t) && lock()) {
+			const uo = readJson(F('updoffer.json'), null), pd = uo ? signed(readKey(F('pending.json'))) : null;
+			if (uo) fs.unlink(F('updoffer.json'));
+			if (pd && type(uo) == 'object' && uo.ver == pd.version && guard('升级程序自更新', () => selfUpdate(uo.u))) { if (held) unlock(); log('有升级程序新副本：先换副本，重启后由新副本装主程序'); return 0; }
+			guard('安装', () => tryPending(false)); if (held) unlock();
+		}
+		// 回滚在等旧版本安装包：到点再试
+		if ((readJson(F('state.json'), null)?.rbNext ?? 0) && lock()) { guard('回滚重试', finishPending); if (held) unlock(); }
+		if (!fs.stat(LOCK())) { if (!guard('看门狗', watchdog)) guard('放开后恢复', recover); }   // 升级、回滚时不看（那时本来就停着）
 		if (getenv('DOTI_UPD_ONCE')) break;
 		// 每分钟一圈；中间每 5 秒看一眼要不要马上检查升级，有就提前进下一圈
 		// 等报到重试（retryAt）时不提前醒，不然有马上检查升级的请求时会空转
@@ -1155,7 +1517,7 @@ function selftest() {
 const cmd = ARGV[0];
 if (cmd == 'daemon') exit(daemon());
 else if (cmd == 'checkin') exit(checkinAndAct() ? 0 : 1);
-else if (cmd == 'install') { const o = signed(readJson(F('pending.json'), null)); if (o && lock()) { if (install(o) != 'retry') fs.unlink(F('pending.json')); unlock(); } exit(0); }
+else if (cmd == 'install') { if (lock()) { tryPending(true); unlock(); } exit(0); }
 else if (cmd == 'selftest') exit(selftest());
 else if (cmd == 'version') { print(VERSION + '\n'); exit(0); }
 else { warn('用法：doti-update daemon | checkin | install | selftest | version\n'); exit(2); }

@@ -13,11 +13,12 @@ export function sh(cmd) {
 };
 
 // 日志：logger(标签) → 写日志的函数。设了 DOTI_LOGFILE（测试）就写文件，否则交给系统日志
+// pri：系统日志优先级（debug / notice / warning / err），不给是 notice
 export function logger(tag) {
-	return msg => {
+	return (msg, pri) => {
 		const f = getenv('DOTI_LOGFILE');
 		if (f) { const h = fs.open(f, 'a'); h.write(msg + '\n'); h.close(); return; }
-		system(['logger', '-t', tag, msg]);
+		system(['logger', '-p', 'user.' + (pri ?? 'notice'), '-t', tag, msg]);
 	};
 };
 

@@ -19,21 +19,44 @@ FETCH=${DOTI_FETCH:-uclient-fetch}
 UCI=${DOTI_UCI:-uci}
 INITD=${DOTI_INITD:-/etc/init.d}
 SOCKFIX=${DOTI_SOCKET_FIX:-/usr/libexec/doti/socket-fix}
+SOCKLOCK=${DOTI_SOCKET_LOCK:-/tmp/doti-socket-fix.pid}
 W=${DOTI_DEPFIX_TMP:-/tmp/doti-dep-fix}
 OPKG_ETC=${DOTI_OPKG_ETC:-/etc/opkg}; OPKG_CONF=${DOTI_OPKG_CONF:-/etc/opkg.conf}; APK_REPOS=${DOTI_APK_REPOS:-/etc/apk/repositories.d}
 MIRRORS=${DOTI_MIRRORS_CN:-https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.aliyun.com/openwrt https://mirrors.ustc.edu.cn/openwrt https://mirror.nju.edu.cn/openwrt}
 OFFICIAL=${DOTI_OFFICIAL:-https://downloads.openwrt.org}
 log() { logger -t doti "$*" 2>/dev/null; [ -n "${DOTI_LOGFILE:-}" ] && echo "$*" >> "$DOTI_LOGFILE"; return 0; }
 lim() { s=$1; shift; "$@" & p=$!; ( sleep "$s"; kill "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; wait "$p"; r=$?; kill "$w" 2>/dev/null; return $r; }
-# 包管理器被占着（安装脚本、升级程序正在装）：等一会儿再来，不算失败。输出在 $out
+# 内存：apk 装包要把整份软件源索引读进内存（25.x 的 packages 索引要近 10MB），64MB 内存的路由器上会被内核杀掉、整机卡住。
+# 装包前看可用内存（MemAvailable），apk 至少 16MB、opkg 至少 6MB；不够先等（刚装完、刚开机时最紧，稳定下来常会回升），
+# 每 30 秒看一次、最多等 10 分钟，还不够这次就不装
+MEMKB=${DOTI_PM_MEMKB:-}
+memfree() { sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\).*/\1/p' "${DOTI_MEMINFO:-/proc/meminfo}" 2>/dev/null; }
+memok() { m=$(memfree); [ -z "$m" ] || [ "$m" -ge "$MEMKB" ]; }
+memwait() {
+	memok && return 0
+	log "补装先等内存：可用 $((m / 1024))MB，要 $((MEMKB / 1024))MB，最多等 10 分钟"
+	i=0; while [ $i -lt "${DOTI_PM_MEMTRIES:-20}" ]; do sleep "${DOTI_PM_MEMSTEP:-30}"; memok && return 0; i=$((i + 1)); done
+	return 1
+}
+# 包管理器被占着（安装脚本、升级程序正在装）：等一会儿再来，不算失败。输出在 $out、退出码在 $rc（137 是被 SIGKILL 结束，多半是内存不够被内核杀掉）
 pm() {
 	i=0
 	while :; do
 		out=$("$@" 2>&1) && return 0
+		rc=$?; [ $rc = 137 ] && return 1
 		case "$out" in *"Could not lock"*|*"Unable to lock"*|*"Resource temporarily unavailable"*) ;; *) return 1;; esac
 		i=$((i + 1)); [ $i -ge 20 ] && return 1
 		sleep "${DOTI_DEPFIX_RETRY:-15}"
 	done
+}
+# 锁：noclobber 新建 pid 文件是原子的，两个同时来只有一个建得成；建不成时看文件里的进程还在不在，
+# 不在了（被杀、断电后残留）就删掉重来一次。刚建好还没写进 pid 的那一下，等一秒再看
+lock_take() {
+	( set -C; echo $$ > "$1" ) 2>/dev/null && return 0
+	p=$(cat "$1" 2>/dev/null); [ -n "$p" ] || { sleep 1; p=$(cat "$1" 2>/dev/null); }
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 1
+	rm -f "$1"
+	( set -C; echo $$ > "$1" ) 2>/dev/null
 }
 # 出错信息的最后一行：去掉引号和反斜杠（放进 JSON；引号里的内容上报时会被当成名字遮掉）
 lastline() { printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -1 | tr -d '"\\\001-\037'"'" | head -c 100; }
@@ -42,8 +65,9 @@ OUT=""; NOTE=""
 [ "${1:-}" = --out ] && { OUT=$2; shift 2; }
 [ "${1:-}" = --note ] && { NOTE=$2; shift 2; }
 [ -n "$OUT" ] && [ $# -gt 0 ] || { echo "用法：dep-fix --out <结果文件> [--note <安装记录>] <项>…" >&2; exit 2; }
-if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then exit 0; fi
-echo $$ > "$LOCK"
+# 上一轮还在跑：退出码 3 表示「进行中」，不写结果
+lock_take "$LOCK" || exit 3
+V0=$(tr -cd '0-9.' < "$R/usr/share/doti/version" 2>/dev/null)
 ITEMS="${LOCK%.pid}.items"
 echo "$*" > "$ITEMS"
 trap 'rm -f "$LOCK" "$ITEMS"; rm -rf "$W"' EXIT
@@ -147,10 +171,15 @@ inst() {
 	srcs; j=0
 	for sv in $SRCS; do
 		j=$((j + 1))
+		# 内存不够、或上一次装包被内核杀掉了：这一轮停下，不换源接着试（每个源都要再读一遍索引，只会再被杀一次）
+		memok || { LOWMEM=1; return 1; }
 		prep "s$j" "$sv" "base packages" || continue
 		pmi "s$j" "$1" && return 0
+		[ "${rc:-0}" = 137 ] && { LOWMEM=1; return 1; }
 		[ -f "$W/s$j/full" ] && continue   # 已经是全部的源了
+		memok || { LOWMEM=1; return 1; }
 		prep "a$j" "$sv" all && pmi "a$j" "$1" && return 0
+		[ "${rc:-0}" = 137 ] && { LOWMEM=1; return 1; }
 	done
 	return 1
 }
@@ -178,18 +207,38 @@ web_conf() {
 }
 
 now() { date +%s; }
-res=""; net=1
+res=""; net=1; LOWMEM=0
 add() { res="$res${res:+,}\"$1\":$2"; }
 need_net=0
 for k in "$@"; do has "$k" || need_net=1; done
 [ "$need_net" = 1 ] && ! online && net=0
+[ -n "$MEMKB" ] || { if isapk; then MEMKB=16384; else MEMKB=6144; fi; }
+# 要装包时先等内存够；等不到这一轮就不装（结果记 mem，管控程序按间隔再来）
+[ "$need_net" = 1 ] && [ $net = 1 ] && ! memwait && { LOWMEM=1; log "补装：可用内存只有 $((${m:-0} / 1024))MB，要 $((MEMKB / 1024))MB，这次不装，过一阵再试"; }
+# 内存不够的结果：带上可用内存（KB）；门铃组件有系统自带的 nc 兜底时照常算能用
+lowmem() { if [ "$1" = mqtt ] && nc_has; then add mqtt "{\"ok\":true,\"nc\":1,\"mem\":${m:-0}}"; else add "$1" "{\"ok\":false,\"mem\":${m:-0}}"; fi; }
 for k in "$@"; do
 	case "$k" in mqtt|web|usign|udp) ;; *) continue ;; esac
 	if [ "$k" = udp ]; then
-		# socket-fix 自己经镜像装、装上后重新启动服务；这里不受它 3 天一次的限制，也不用等开机
-		out=""
-		has udp || { [ $net = 1 ] && out=$(DOTI_SOCKET_MARK="$W.udp-mark" DOTI_SOCKET_WAIT=0 sh "$SOCKFIX" 2>&1); rm -f "$W.udp-mark"; }
-		if has udp; then add udp '{"ok":true}'; else add udp "{\"ok\":false,\"er\":\"$(lastline "$out")\"}"; fi
+		# socket-fix 自己经镜像装、装上后重新启动服务；这里不受它 3 天一次的限制，也不用等开机。
+		# 它正在别处跑（服务启动时排的）：等它跑完（最多 10 分钟）再看，还在跑就记「进行中」（busy），不算没装上
+		out=""; src=0; i=0
+		while ! has udp && [ $i -lt 40 ]; do
+			p=$(cat "$SOCKLOCK" 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null || break
+			sleep "${DOTI_DEPFIX_RETRY:-15}"; i=$((i + 1))
+		done
+		# 调之前记下锁的样子（空闲 / 有人拿着 / 残留），没装上时写进日志，排查是不是两边抢着装
+		lk=空闲; p=$(cat "$SOCKLOCK" 2>/dev/null); [ -n "$p" ] && { kill -0 "$p" 2>/dev/null && lk="进程 $p 拿着" || lk="残留（进程 $p 已不在）"; }
+		has udp || { [ $net = 1 ] && [ $LOWMEM = 0 ] && { out=$(DOTI_SOCKET_MARK="$W.udp-mark" DOTI_SOCKET_WAIT=0 DOTI_SOCKET_LOCK="$SOCKLOCK" DOTI_PM_MEMTRIES=0 DOTI_PM_MEMKB="$MEMKB" sh "$SOCKFIX" 2>&1); src=$?; }; rm -f "$W.udp-mark"; }
+		if has udp; then add udp '{"ok":true}'
+		elif [ $LOWMEM = 1 ] || [ $src = 4 ]; then memok; LOWMEM=1; lowmem udp
+		elif [ $src = 3 ]; then add udp '{"ok":false,"busy":1,"er":"busy"}'
+		else
+			er=$(lastline "$out")
+			[ -n "$er" ] || er="补装程序没有输出就结束了（退出码 ${src}）"
+			log "补装电脑版微信通道组件没成功：${er}（调用前锁：${lk}，退出码 ${src}，经过见 /tmp/doti/socket-fix.log）"
+			add udp "{\"ok\":false,\"er\":\"$er\"}"
+		fi
 		continue
 	fi
 	if has "$k"; then
@@ -198,12 +247,16 @@ for k in "$@"; do
 		continue
 	fi
 	[ $net = 1 ] || { add "$k" '{"ok":false,"er":"net"}'; continue; }
+	[ $LOWMEM = 1 ] && { lowmem "$k"; continue; }
 	out=""
 	inst "$(pkg "$k")"
 	if has "$k"; then
 		log "已补装 $(pkg "$k")"
 		[ "$k" = web ] && web_conf
 		add "$k" '{"ok":true}'
+	elif [ $LOWMEM = 1 ]; then
+		memok; log "补装 $(pkg "$k")：可用内存只有 $((${m:-0} / 1024))MB，装包会被系统结束，这次不装，过一阵再试"
+		lowmem "$k"
 	else
 		er=$(lastline "$out")
 		log "补装 $(pkg "$k") 没成功：$er"
@@ -223,5 +276,6 @@ if [ -n "$NOTE" ] && [ -f "$NOTE" ] && { has mqtt || nc_has; } && has usign && h
 	fi
 fi
 mkdir -p "$(dirname "$OUT")"
-printf '{"at":%s,"net":%s,"r":{%s}}\n' "$(now)" "$net" "$res" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
+# v：这一轮开始时的主程序版本。在线升级时旧版本起的补装可能在新版本启动后才写完，主程序据此不把它算成自己的
+printf '{"at":%s,"v":"%s","net":%s,"r":{%s}}\n' "$(now)" "$V0" "$net" "$res" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
 exit 0

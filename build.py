@@ -54,12 +54,12 @@ case "$v" in SNAPSHOT|"") exit 0 ;; esac
 maj=${v%%.*}; rest=${v#*.}; min=${rest%%.*}
 case "$maj$min" in *[!0-9]*) exit 0 ;; esac
 if [ "$maj" -lt 22 ] || { [ "$maj" -eq 22 ] && [ "$min" -lt 3 ]; }; then
-	echo "一点守护需要 OpenWrt 22.03 及以上（当前 $v）。安装已终止。" >&2
+	echo "一点守护需要 OpenWrt 22.03 及以上（当前 ${v}）。安装已终止。" >&2
 	exit 1
 fi
 exit 0
 """
-# 2.3.7 起主程序不再依赖门铃组件：从老版本升级时，包管理器会把当初作为依赖装上的门铃组件当成没用的卸掉（12-09 K2P 实测）。
+# 2.3.7 起主程序不再依赖门铃组件：从老版本升级时，包管理器会把当初作为依赖装上的门铃组件当成没用的卸掉。
 # 门铃默认用门铃组件（装不上时主程序用系统自带的 nc 兜底）。
 # 装完 10 秒后看一眼，没有就在后台补装（dep-fix 会等包管理器的锁）；一键安装脚本还在跑时交给它收尾补装
 BELL_KEEP = """( sleep 10; [ -x /usr/bin/mosquitto_sub ] || [ -d /tmp/doti-install ] || /usr/libexec/doti/dep-fix --out /tmp/doti/depfix-done.json --note /etc/doti/install.json mqtt ) </dev/null >/dev/null 2>&1 &
@@ -76,20 +76,22 @@ rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
 """ + BELL_KEEP + """exit 0
 """
 # 停服务、删三张表。真正卸载（不是升级：opkg 升级时参数是 upgrade，apk 升级不跑这个脚本）前尽力告诉云端一声，
-# 最多等 3 秒，失败不影响卸载；停了服务再撤掉一点守护加的网络、WiFi、防火墙、网页服务设置，接管的家长 WiFi 改回原名（doti restore）
+# 最多等 3 秒，没报完的留在后台接着报（上报自己有超时）、不掐断——慢机器光把程序跑起来就要一两秒，掐断就报不上去；失败不影响卸载；停了服务再撤掉一点守护加的网络、WiFi、防火墙、网页服务设置，接管的家长 WiFi 改回原名（doti restore）。
+# 还原失败就中止卸载（包管理器保留文件），并把服务重新启用、启动，免得装着却不管
 PRERM = """#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 if [ "$1" != upgrade ] && [ -x /usr/sbin/doti ]; then
-	/usr/sbin/doti bye >/dev/null 2>&1 & p=$!
-	( sleep 3; kill $p 2>/dev/null ) >/dev/null 2>&1 & w=$!
-	wait $p 2>/dev/null; kill $w 2>/dev/null
+	/usr/sbin/doti bye >/dev/null 2>&1 </dev/null & p=$!
+	i=0; while [ $i -lt 3 ] && kill -0 $p 2>/dev/null; do sleep 1; i=$((i+1)); done
 fi
 /etc/init.d/doti stop 2>/dev/null
 /etc/init.d/doti disable 2>/dev/null
 for t in doti doti_limit doti_dns; do nft delete table inet $t 2>/dev/null; done
 if [ "$1" != upgrade ] && [ -x /usr/sbin/doti ]; then
 	if ! /usr/sbin/doti restore; then
-		echo '网口或网络配置还原失败，保留安装文件以便重试；管控规则已清除。' >&2
+		/etc/init.d/doti enable 2>/dev/null
+		/etc/init.d/doti start 2>/dev/null
+		echo '网口或网络配置还原失败，没有卸载；一点守护已重新启动，照常管理，可以再试一次卸载。' >&2
 		exit 1
 	fi
 fi
@@ -148,7 +150,7 @@ Maintainer: 一点守护
 Description: 一点守护升级程序：每日报到、在线升级（验签、体检、回滚）。
 """
 # 装包（手动或安装脚本）时包里的就是最新的：去掉在线自更新留下的副本，免得启动器还用旧副本
-UCLEAR = """rm -rf /etc/doti-updater/slot-a /etc/doti-updater/slot-b /etc/doti-updater/active /etc/doti-updater/bad-slot /etc/doti-updater/fails
+UCLEAR = """rm -rf /etc/doti-updater/slot-a /etc/doti-updater/slot-b /etc/doti-updater/active /etc/doti-updater/bad-slot /etc/doti-updater/fails /etc/doti-updater/selfup.json
 """
 UPOSTINST = """#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0

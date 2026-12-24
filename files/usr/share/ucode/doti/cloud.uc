@@ -2,10 +2,11 @@
 'use strict';
 import * as fs from 'fs';
 
-// 云端地址：主地址和备用地址，主地址网络不通（没有 JSON 回包）时用备用
+// 云端地址：主地址和备用地址，主地址网络不通（没有 JSON 回包）时用备用。地址文件随主程序包安装，卸载后就没有了
 export function urls() {
-	const a = getenv('DOTI_CLOUD') || trim(fs.readfile('/usr/share/doti/cloud') ?? '');
-	const b = getenv('DOTI_CLOUD_BACKUP') ?? trim(fs.readfile('/usr/share/doti/cloud-backup') ?? '');
+	const sys = getenv('DOTI_SYSROOT') || '';
+	const a = getenv('DOTI_CLOUD') || trim(fs.readfile(sys + '/usr/share/doti/cloud') ?? '');
+	const b = getenv('DOTI_CLOUD_BACKUP') ?? trim(fs.readfile(sys + '/usr/share/doti/cloud-backup') ?? '');
 	return filter([a, b], (u, i) => u && (i == 0 || u != a));
 };
 export function url() { return urls()[0] ?? ''; };
@@ -16,11 +17,22 @@ export function envelope(hmac, id, op, ts, body) {
 	return { op, id: id.id, ts, body: b, sig: hmac(id.key, 'doti1|req|' + op + '|' + ts + '|' + b) };
 };
 
-export function post(hmac, id, op, ts, body, dir, timeout) {
-	const us = urls();
+// 请求临时文件：带进程号和随机数。几个进程可能同时发同一种请求（一键修复的「完成」还在发，重新安装已经开始），
+// 同名文件会被对方覆盖、发完删掉，两边各丢一条
+export function reqFile(dir, op) {
+	const f = fs.open('/dev/urandom', 'r'), b = f ? f.read(4) : null;
+	if (f) f.close();
+	let r = '';
+	for (let i = 0; i < length(b ?? ''); i++) r += sprintf('%02x', ord(b, i));
+	return dir + '/req-' + op + '-' + (fs.readlink('/proc/self') ?? '0') + '-' + r + '.json';
+};
+
+// us：事先取好的地址（地址文件会被删掉的场合用，比如卸载之后），不传就现读
+export function post(hmac, id, op, ts, body, dir, timeout, us) {
+	if (type(us) != 'array') us = urls();
 	timeout = type(timeout) == 'int' && timeout > 0 ? timeout : 10;
 	if (!length(us)) return null;
-	const f = dir + '/req-' + op + '.json';
+	const f = reqFile(dir, op);
 	fs.writefile(f, sprintf('%J', envelope(hmac, id, op, ts, body)));
 	fs.chmod(f, 0600);
 	let r = null;

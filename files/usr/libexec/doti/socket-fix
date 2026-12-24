@@ -11,20 +11,48 @@ LOCK=${DOTI_SOCKET_LOCK:-/tmp/doti-socket-fix.pid}
 OPKG=${DOTI_OPKG:-opkg}
 APK=${DOTI_APK:-apk}
 W=${DOTI_SOCKET_TMP:-/tmp/doti-socket-fix}
+# 没装上时把经过留在这里（只留最近一次）：哪一步、包管理器最后几十行输出，排查「原因不明」用
+DIAG=${DOTI_SOCKET_DIAG:-/tmp/doti/socket-fix.log}
 OPKG_ETC=${DOTI_OPKG_ETC:-/etc/opkg}; OPKG_CONF=${DOTI_OPKG_CONF:-/etc/opkg.conf}; APK_REPOS=${DOTI_APK_REPOS:-/etc/apk/repositories.d}
 # 国内镜像（和一键安装脚本一样，先试；国内连官方源经常不通）：只用临时配置，不改系统的软件源
 MIRRORS=${DOTI_MIRRORS_CN:-https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.aliyun.com/openwrt}
 log() { logger -t doti "$*" 2>/dev/null; [ -n "${DOTI_LOGFILE:-}" ] && echo "$*" >> "$DOTI_LOGFILE"; return 0; }
 lim() { s=$1; shift; "$@" & p=$!; ( sleep "$s"; kill "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; wait "$p"; r=$?; kill "$w" 2>/dev/null; return $r; }
-# 包管理器被占着（安装脚本或别的程序正在装）：等一会儿再来，不算失败。结果在 $out
+# 内存：apk 装包要把整份软件源索引读进内存（25.x 的 packages 索引要近 10MB），64MB 内存的路由器上会被内核杀掉、整机卡住。
+# 装包前看可用内存（MemAvailable），apk 至少 16MB、opkg 至少 6MB；不够先等（刚装完、刚开机时最紧，稳定下来常会回升），
+# 每 30 秒看一次、最多等 10 分钟，还不够这次就不装
+MEMKB=${DOTI_PM_MEMKB:-}
+memfree() { sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\).*/\1/p' "${DOTI_MEMINFO:-/proc/meminfo}" 2>/dev/null; }
+memok() { m=$(memfree); [ -z "$m" ] || [ "$m" -ge "$MEMKB" ]; }
+memwait() {
+	memok && return 0
+	log "补装先等内存：可用 $((m / 1024))MB，要 $((MEMKB / 1024))MB，最多等 10 分钟"
+	i=0; while [ $i -lt "${DOTI_PM_MEMTRIES:-20}" ]; do sleep "${DOTI_PM_MEMSTEP:-30}"; memok && return 0; i=$((i + 1)); done
+	return 1
+}
+# 包管理器被占着（安装脚本或别的程序正在装）：等一会儿再来，不算失败。结果在 $out、退出码在 $rc（137 是被 SIGKILL 结束，多半是内存不够被内核杀掉）；
+# 每次的步骤、退出码和输出记进 $W.trail，没装上时整理进 DIAG
+step="准备"
 pm() {
 	i=0
 	while :; do
-		out=$("$@" 2>&1) && return 0
+		out=$("$@" 2>&1) && { echo "[$step] 退出码 0" >> "$W.trail"; return 0; }
+		rc=$?; { echo "[$step] 退出码 ${rc}：$*"; printf '%s\n' "$out" | tail -20; } >> "$W.trail" 2>/dev/null
+		[ $rc = 137 ] && return 1
 		case "$out" in *"Could not lock"*|*"Unable to lock"*|*"Resource temporarily unavailable"*) ;; *) return 1;; esac
 		i=$((i + 1)); [ $i -ge 20 ] && return 1
 		sleep "${DOTI_SOCKET_RETRY:-15}"
 	done
+}
+
+# 锁：noclobber 新建 pid 文件是原子的，两个同时来只有一个建得成；建不成时看文件里的进程还在不在，
+# 不在了（被杀、断电后残留）就删掉重来一次。刚建好还没写进 pid 的那一下，等一秒再看
+lock_take() {
+	( set -C; echo $$ > "$1" ) 2>/dev/null && return 0
+	p=$(cat "$1" 2>/dev/null); [ -n "$p" ] || { sleep 1; p=$(cat "$1" 2>/dev/null); }
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 1
+	rm -f "$1"
+	( set -C; echo $$ > "$1" ) 2>/dev/null
 }
 
 have() { [ -f "$SO" ] || { [ -f "$NIXIO" ] && [ -x "$LUA" ]; }; }
@@ -33,30 +61,46 @@ now=$(date +%s)
 last=$(cat "$MARK" 2>/dev/null)
 case "$last" in ''|*[!0-9]*) last=0;; esac
 [ $((now - last)) -lt 259200 ] && exit 0
-if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then exit 0; fi
-echo $$ > "$LOCK"
+# 另一个补装正在跑：退出码 3 表示「进行中」，不是失败（dep-fix 据此不报缺）
+lock_take "$LOCK" || { echo "电脑版微信通道组件正在后台补装" >&2; exit 3; }
 trap 'rm -f "$LOCK"' EXIT
-sleep "${DOTI_SOCKET_WAIT:-60}"   # 刚开机：等网络和时间准了再装
+# 刚开机：等网络和时间准了再装——只在开机不到 3 分钟时等（等到开机满 3 分钟，最多 60 秒）；
+# 平时（装一点守护、重启服务时路由器早就开着）网络是通的，不用等，电脑版微信装完十几秒就能连
+if [ -n "${DOTI_SOCKET_WAIT:-}" ]; then sleep "$DOTI_SOCKET_WAIT"
+else
+	up=$(cut -d. -f1 "${DOTI_UPTIME:-/proc/uptime}" 2>/dev/null); boot=${DOTI_SOCKET_BOOT:-180}
+	case "$up" in ''|*[!0-9]*) up=0 ;; esac
+	w=$((boot - up)); [ $w -gt 60 ] && w=60
+	[ $w -gt 0 ] && sleep "$w"
+fi
 # 一键安装脚本还在跑（它的临时目录在）：等它装完（它自己也会装这些组件），最多等 10 分钟
 i=0; while [ -d "${DOTI_INSTALL_TMP:-/tmp/doti-install}" ] && [ $i -lt 40 ]; do sleep "${DOTI_SOCKET_RETRY:-15}"; i=$((i + 1)); done
 # 这一阵里安装脚本可能已经装好了
 have && { /etc/init.d/doti start >/dev/null 2>&1; exit 0; }
+# 内存不够：不装、不记 3 天的标记（下次服务启动再看），退出码 4 告诉 dep-fix 是内存不够
+[ -n "$MEMKB" ] || { if command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; then MEMKB=16384; else MEMKB=6144; fi; }
+memwait || { log "补装 UDP 通道组件：可用内存只有 $((${m:-0} / 1024))MB，要 $((MEMKB / 1024))MB，这次不装"; echo "内存不够" >&2; exit 4; }
 mkdir -p "$(dirname "$MARK")"; date +%s > "$MARK"
+rm -f "$W.trail"
 # opkg：先装 socket 模块，源里没有再装 nixio 和 lua。参数是 opkg 命令（可带临时配置）
 opkg_try() { pm "$@" install ucode-mod-socket || { [ -f "$SO" ] || pm "$@" install luci-lib-nixio lua; }; }
 if command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; then
 	for m in $MIRRORS; do
 		rm -rf "$W"; mkdir -p "$W"
 		cat "$APK_REPOS"/*.list 2>/dev/null | sed "s#https*://downloads.openwrt.org#$m#" > "$W/repos"
-		[ -s "$W/repos" ] || continue
-		lim 300 "$APK" update --repositories-file "$W/repos" >/dev/null 2>&1
+		[ -s "$W/repos" ] || { echo "[镜像 ${m#*://}] 系统没有软件源列表（$APK_REPOS/*.list），跳过" >> "$W.trail"; continue; }
+		h=${m#*://}; step="镜像 ${h%%/*}"
+		lim 300 "$APK" update --repositories-file "$W/repos" >/dev/null 2>&1 || echo "[$step] 更新索引没成功" >> "$W.trail"
 		pm "$APK" add --repositories-file "$W/repos" ucode-mod-socket && break
+		# 被内核杀掉（内存不够）或内存已经不够了：不换源接着试
+		{ [ "${rc:-0}" = 137 ] || ! memok; } && { step="${step}（内存不够，停下）"; killed=1; break; }
 	done
-	have || { lim 300 "$APK" update >/dev/null 2>&1; pm "$APK" add ucode-mod-socket; }
+	[ -n "${killed:-}" ] || have || { step="系统源"; lim 300 "$APK" update >/dev/null 2>&1 || echo "[$step] 更新索引没成功" >> "$W.trail"; pm "$APK" add ucode-mod-socket; }
 else
 	for m in $MIRRORS; do
 		rm -rf "$W"; mkdir -p "$W/feeds" "$W/lists"
 		for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && sed "s#https*://downloads.openwrt.org#$m#" "$f" > "$W/feeds/${f##*/}"; done
+		h=${m#*://}; step="镜像 ${h%%/*}"
 		sed "s#^lists_dir .*#lists_dir ext $W/lists#" "$OPKG_CONF" > "$W/opkg.conf" 2>/dev/null
 		grep -q '^lists_dir' "$W/opkg.conf" || echo "lists_dir ext $W/lists" >> "$W/opkg.conf"
 		# 个别源（如 telephony）镜像上没有时 update 报错，其余索引照样能用：不看 update 的结果，直接装
@@ -64,16 +108,22 @@ else
 		opkg_try env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf"
 		have && break
 	done
-	have || { pm lim 180 "$OPKG" update; opkg_try "$OPKG"; }
+	have || { step="系统源"; pm lim 180 "$OPKG" update; opkg_try "$OPKG"; }
 fi
 rm -rf "$W"
 if have; then
+	rm -f "$W.trail"
 	if [ -f "$SO" ]; then log "已补装 ucode-mod-socket，电脑版微信可以连路由器了"
 	else log "已补装 luci-lib-nixio 和 lua（Lua 版 UDP 通道），电脑版微信可以连路由器了"; fi
 	/etc/init.d/doti start >/dev/null 2>&1
 	exit 0
 fi
 er=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1)
+# 包管理器什么都没说（多半是被超时掐掉、或者一个源都没取到）：说清停在哪一步，别让上报变成「原因不明」
+[ -n "$er" ] || er="装包没成功，包管理器没有输出（停在：${step}）"
+mkdir -p "$(dirname "$DIAG")" 2>/dev/null
+{ echo "时间 $(date '+%F %T')，开机 $(cut -d' ' -f1 /proc/uptime 2>/dev/null) 秒，包管理器 $(command -v "$OPKG" >/dev/null 2>&1 && echo opkg || echo apk)"; cat "$W.trail" 2>/dev/null; echo "结论：${er}"; } > "$DIAG" 2>/dev/null
+rm -f "$W.trail"
 log "补装 UDP 通道组件（ucode-mod-socket / luci-lib-nixio + lua）没成功（电脑版微信连不上路由器，手机不受影响），3 天后再试：$er"
 echo "$er" >&2   # 由 dep-fix 调用时，它取这一行当原因
 exit 1

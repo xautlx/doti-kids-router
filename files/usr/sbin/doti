@@ -17,7 +17,7 @@ import { append as evAppend, step as evStep } from 'doti.events';
 import { bumpGen, ensureDirs, etc, gen, readJson, setApplied, takeMark, tmp, withLock, writeJson, writeSecret, writeText } from 'doti.store';
 import { hmacSha256, sha256 } from 'doti.hmac';
 import { cleanAvatar, emptyList, toPublic, indexOf as listIndex, isParent, join as listJoin, remove as listRemove, setProfile, sign, verify } from 'doti.auth';
-import { backoff, post as cloudPost, url as cloudUrl } from 'doti.cloud';
+import { backoff, post as cloudPost, url as cloudUrl, urls as cloudUrls } from 'doti.cloud';
 import { hexRand, lanAddr, logger, sh } from 'doti.sys';
 import { make as accountMake } from 'doti.account';
 import { collect as envCollect } from 'doti.env';
@@ -26,10 +26,10 @@ import { plan as restorePlan } from 'doti.restore';
 import { settle as portSettle, supported as portSupported } from 'doti.portmove';
 import { giveBack as portGiveBack, layout as portLayout, physical as portPhysical, linked } from 'doti.port';
 import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.errs';
-import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, pick as diagPick } from 'doti.diag';
+import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, newer as diagNewer, own as diagOwn, pick as diagPick, scrubLog } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.4.4';
+const VERSION = '2.5.0';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -63,7 +63,29 @@ const cfg = {
 
 const log0 = logger('doti');
 let logRing = [];   // 最近 20 行日志（只在内存里）：出错时取出错前的几行当现场
-function log(msg) { push(logRing, '' + msg); if (length(logRing) > 20) shift(logRing); log0(msg); }
+// 管控程序（run）另把最近 20 行带时间的日志同步写到内存盘：系统日志被别的程序刷满（如 tailscaled）、或者进程被杀，
+// 下次启动还能拿到上一个进程最后在做什么（崩溃现场用）
+let ringFile = null, ringT = [];
+function log(msg, pri) {
+	push(logRing, '' + msg); if (length(logRing) > 20) shift(logRing);
+	if (ringFile) {
+		const lt = localtime(time());
+		push(ringT, sprintf('%02d:%02d:%02d %s', lt.hour, lt.min, lt.sec, msg)); if (length(ringT) > 20) shift(ringT);
+		try { fs.writefile(ringFile, join('\n', ringT) + '\n'); } catch (e) {}
+	}
+	log0(msg, pri);
+}
+// 日志分级（系统日志优先级）：logDebug 判断过程、「为什么没做」（平时不输出）/ log 正常动作（info）/ logWarn 不正常但能自己恢复 /
+// logErr 出错、失败。warn、error 始终输出；debug 要打开：环境变量 DOTI_LOG_LEVEL=debug（测试），或 echo debug > /etc/doti/loglevel
+// （排查，24 小时后自动不算）。哪里有问题、怀疑哪里就在哪里加，查完不删
+function logWarn(msg) { log(msg, 'warning'); }
+function logErr(msg) { log(msg, 'err'); }
+function debugOn() {
+	if (getenv('DOTI_LOG_LEVEL')) return getenv('DOTI_LOG_LEVEL') == 'debug';
+	const f = etc('loglevel'), s = fs.stat(f);
+	return !!s && time() - s.mtime < 86400 && trim(fs.readfile(f) ?? '') == 'debug';
+}
+function logDebug(msg) { if (debugOn()) log('[调试] ' + msg, 'debug'); }
 function exists(f) { return fs.stat(f) != null; }
 let vclock = getenv('DOTI_LOOPS') ? +(getenv('DOTI_VSTART') ?? 1000) : null, loops = +(getenv('DOTI_LOOPS') ?? 0);
 function mono() { if (vclock != null) return vclock; const u = fs.readfile('/proc/uptime'); return u ? +split(u, ' ')[0] : time(); }
@@ -251,8 +273,32 @@ function freeIpsSeen(r) {
 // 设置里没带这个开关的按默认（关）
 function lanFreeOf(ns) { return !!(ns?.lanFree ?? LAN_FREE_DEFAULT); }
 
+// 升级程序暂停管控（升级、回滚试运行，等旧版本安装包，回滚不了）：/etc/doti-updater/hold.json { why, at, until[, ver] }。
+// 有效期内不下发统计、屏蔽、限速规则，不计时（等同放开），照常采样、写状态和自检，供升级程序体检；
+// 刚进暂停时撤掉已有的规则表。过了 until、ver 不是自己的版本都不算；到期时间远得不对（系统时间改过）照样暂停，由升级程序按现在重算。
+// 回滚不了（fail）、再试运行（retry）且是自己这个版本的，到期也照样暂停：只有升级程序再试运行体检通过才删标记。
+// 解除后下一圈重新下发
+let holdNow = null;
+function holdRead() {
+	const h = readJson(cfg.updDir + '/hold.json', null), t = now();
+	if (type(h) != 'object' || (type(h.until) != 'int' && type(h.until) != 'double')) return null;
+	if (h.until <= t && !(h.ver == VERSION && (h.why == 'fail' || h.why == 'retry'))) return null;
+	return h.ver == null || h.ver == VERSION ? h : null;
+}
+function holdStep() {
+	const h = holdRead();
+	if (h && !holdNow) {
+		nftApply(cfg.nft, tmp('fail-open.nft'), removeAll);
+		baseKey = blkKey = limitKey = null;
+		log('升级程序暂停管控（' + (h.why ?? '?') + '）：不下发规则、不计时，网络放开');
+	}
+	else if (!h && holdNow) log('升级程序解除暂停：恢复管控');
+	holdNow = h;
+}
+
 // 统计表：打开「家里局域网不计时、不限速」的网络只统计和内网以外的流量；设置变了重新下发
 function baseApply(c) {
+	if (holdNow) return;
 	const gs = map(c.nets, n => ({ ...n, lanFree: lanFreeOf(netSettings(c, n.key)) }));
 	const k = join(',', map(gs, g => g.key + (g.lanFree ? '+lan' : ''))) + '|' + ipKey();
 	if (k == baseKey) return;
@@ -306,6 +352,7 @@ function dnsAlive(key) {
 	return fs.stat('/proc/self') ? fs.stat('/proc/' + pid) != null : system(sprintf('kill -0 %d 2>/dev/null', pid)) == 0;
 }
 function blockTick(c, en) {
+	if (holdNow) return;
 	const d = blockDir(etc('blocklist'), readJson(etc('blocklist/manifest.json'), null), cfg.blocklist, readJson(cfg.blocklist + '/manifest.json', null));
 	const custom = filter(map(c.settings.block?.custom ?? [], cleanDomain), x => x);
 	const texts = {};
@@ -508,6 +555,7 @@ function netStep(n, ns, x) {
 }
 // 限速规则：限速中的网络变了（或到了定期重下的时候）才重下
 function limitApply(outs, m) {
+	if (holdNow) return;
 	const lim = map(filter(outs, o => o.limited || o.closed), o => ({ key: o.key, dev: o.dev, kbps: o.kbps, lanFree: o.lanFree, closed: o.closed }));
 	const key = join(',', sort(map(lim, x => x.dev + '@' + (x.closed ? 'closed' : x.kbps) + (x.lanFree ? '+lan' : '')))) + '|' + ipKey();
 	if (key == limitKey && m - lastLimit < REAPPLY) return;
@@ -540,8 +588,9 @@ function persist(id, c, outs, t, lt, on) {
 // 各孩子网络这一圈是不是启用着（上一次的，变了记一行日志）
 let enPrev = {};
 function tick(id, c) {
+	holdStep();
 	const m = mono();
-	const dt = lastTick == null ? 0 : min(DT_MAX, m - lastTick);
+	const dt = holdNow || lastTick == null ? 0 : min(DT_MAX, m - lastTick);   // 暂停管控时不计时
 	lastTick = m;
 	const t = now(), lt = localtime(t), day = today(lt);
 	usageRoll(day, lt.hour);
@@ -917,7 +966,7 @@ function unbind(remote) {
 	if (r[1] || r[0]?.error) { errNote('store', r[0]?.error ?? '解除绑定：拿不到锁'); return 1; }
 	writeText(tmp('claim-from'), '' + mono());
 	writeText(tmp('claim-src'), remote ? 'wipe' : 'unbind');
-	writeJson(etc('why.json'), { why: remote ? 'wipe' : 'unbind', prev: old.code ?? '' });   // 新身份登记时告诉云端为什么换了身份（260 A6）
+	writeJson(etc('why.json'), { why: remote ? 'wipe' : 'unbind', prev: old.code ?? '' });   // 新身份登记时告诉云端为什么换了身份
 	bumpGen();
 	// 还口和本地清理成功后才删除云端备份；旧身份的回包不能改写刚生成的新身份。
 	if (!remote && old.registered) {
@@ -1014,7 +1063,11 @@ function depFixStep(h) {
 	try {
 		let st = readJson(etc('depfix.json'), null);
 		const done = readJson(tmp('depfix-done.json'), null);
-		if (done != null) {
+		// 别的版本起的补装（在线升级时旧版本的补装在新版本启动后才写完）：不算这个版本的次数和失败，只记一行。
+		// 这个版本的补装脚本一定写 v（读不到主程序版本时是空串，再看补装记录）；完全没有 v 的是升级前的老补装脚本写的
+		const mine = done == null ? false : !('v' in done) ? false : done.v ? done.v == VERSION : (st == null || st.v == VERSION);
+		if (done != null && !mine) { fs.unlink(tmp('depfix-done.json')); logWarn('补装：收到升级前（' + (done.v || st?.v || '旧版本') + '）的补装结果，不算这个版本的'); }
+		else if (done != null) {
 			fs.unlink(tmp('depfix-done.json'));
 			const d = fixDone(st, VERSION, done);
 			st = d.st;
@@ -1055,12 +1108,23 @@ function reportBuild(id, c) {
 		...(envCache ? { env: envCache } : {}), ...(hcCache ? { hc: hcCache } : {}), ...(type(inst) == 'object' ? { inst } : {}), ...(type(pb) == 'object' ? { prebind: pb } : {}), ...(type(ac) == 'object' ? { auto: ac } : {}),
 		errs: er.errs, ctx: er.ctx });
 }
+// 新版本（新装、重新安装、命令行换版本、在线升级都算）第一次自检做完、数据包写好后，让升级程序马上报到一次：
+// 云端几分钟内就能看到新版本和它的自检结果，不用等报到节奏（装了两周以上的路由器要等到第二天凌晨）。
+// 每个版本只一次，记在 /etc/doti/ckver；升级程序和它后台的报到用同一把锁、云端 60 秒内只收一次，不会重复
+function verCheckin(id) {
+	if (!id?.registered || hcCache == null || trim(fs.readfile(etc('ckver')) ?? '') == VERSION) return;
+	writeText(etc('ckver'), VERSION);
+	if (!exists(cfg.updater)) return;   // 没装升级程序：主程序自己的报到兜底照旧（updaterOk / checkinDue）
+	system(sprintf('( %s checkin ) </dev/null >/dev/null 2>&1 &', shq(cfg.updater)));
+	log('新版本 ' + VERSION + ' 第一次自检做完，马上报到一次');
+}
 function reportStep(id, c) {
 	const m = mono();
 	// 第一次自检到点（启动 3 分钟）也马上写一次，后台状态页不用等 10 分钟
 	if (m - reportAt < REPORT_GAP && !(errDirty && m - reportAt >= 30) && !(hcCache == null && m - hcStart >= HC_WAIT)) return;
 	reportAt = m; errDirty = false;
 	try { writeJson(tmp('report.json'), reportBuild(id, c)); } catch (e) { log('数据包没写上：' + e); }
+	try { verCheckin(id); } catch (e) { log('马上报到没排上：' + e); }
 }
 // 运行日志自动上传（doti.diag）：装完 / 升级后第一次自检、自检出现新的缺项、绑定成功 2 分钟后，传一份一点守护自己的日志（清理过）。
 // 每 10 秒看一次；状态记在 /etc/doti/diagup.json（只在种类状态、计数变了时写）；失败只记日志
@@ -1077,12 +1141,13 @@ function diagStep(id) {
 	let st = r0[0];
 	const trig = r0[1];
 	if (trig) {
-		const body = diagFit({ trig, ver: VERSION, ...(hcCache ? { hc: hcCache } : {}), sys: errSys(),
-			lines: diagPick(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null')) });
+		// 只传上一份之后的新行（inc），接不上就传最近 200 行
+		const nw = diagNewer(diagPick(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null')), st?.last);
+		const body = diagFit({ trig, ver: VERSION, ...(hcCache ? { hc: hcCache } : {}), sys: errSys(), ...(nw[1] ? { inc: true } : {}), lines: nw[0] });
 		const r = call(id, 'diag', body), okd = !!r?.ok;
 		if (!okd) log('运行日志没传上（' + (r?.error ?? '没连上云端') + '），' + ((diagTries[trig]?.n ?? 0) < 2 ? '10 分钟后再试' : '这次不传了'));
-		st = diagDone(st, o, trig, okd, r);
-		if (okd) log('运行日志已上传（' + trig + '，' + length(body.lines) + ' 行）');
+		st = diagDone(st, o, trig, okd, r, body.lines[length(body.lines) - 1]);
+		if (okd) log('运行日志已上传（' + trig + '，' + (nw[1] ? '上一份之后新增 ' : '') + length(body.lines) + ' 行）');
 	}
 	if (sprintf('%J', st) != sprintf('%J', st0)) writeJson(etc('diagup.json'), st);
 }
@@ -1307,7 +1372,7 @@ function rootTempNote() {
 }
 
 // 后台状态页（LuCI 每 30 秒调一次 doti info）打开过几次：隔 10 分钟以上算新的一次；最近一次停在哪一步（open：两步扫码 / closed：家长 WiFi 已关闭）。
-// 只在没绑定时记，随绑定前诊断报上去（260 A1、A2）
+// 只在没绑定时记，随绑定前诊断报上去
 function luciNote(x) {
 	if (x.parents > 0 || !exists(tmp(''))) return;
 	const t = now(), v = readJson(tmp('luci.json'), null), o = type(v) == 'object' ? v : { n: 0, first: t, last: 0 };
@@ -1350,32 +1415,59 @@ function compHas(k) {
 const COMP_NAME = { mqtt: '门铃组件', web: '网页服务', usign: '验签组件', udp: '电脑版微信通道组件' };
 function sleepS(n) { if (!getenv('DOTI_NOWAIT')) sleep(n * 1000); }
 
+// 维护操作上报：repair / reinstall / uninstall 在关键节点把执行情况发给云端，供开发管理和设备生命周期时间线用。
+// 只报已登记的路由器；失败只记日志、不影响操作。数据是操作名、状态、结果、自检缺项、卸载原因，
+// 以及家长卸载时自己填的补充说明（最多 200 字，和运行日志一样去掉 MAC 地址和「密码=…」这类值）。
+// 重装、卸载会中断主程序（甚至删掉主程序），所以正式执行前就要先上报；卸载执行后进程还在内存里，仍能上报结果。
+// keep：事先取好的身份和云端地址（卸载后地址文件随包删掉，「完成」那次用它）。
+// 一次操作（一个进程）里有一次没发出去，后面的中间节点就不再发（断网时每步都要等超时），「完成」仍试一次
+// 超时 10 秒：修复、重装时路由器正忙（重启服务、补装组件），慢 CPU 上一次 HTTPS 请求就要 3 秒上下
+let opsDown = false;
+function opsKeep() { return { id: readJson(etc('identity.json'), null), us: cloudUrls() }; }
+function opsNote(k, st, o, keep) {
+	const id = keep ? keep.id : readJson(etc('identity.json'), null);
+	if (!id?.registered || !id?.key || !id?.id) return;
+	if (opsDown && st != 'done') return;
+	const body = { k, st, ver: VERSION, at: now(), ...(o?.src ? { src: o.src } : {}), ...(o?.rc != null ? { rc: o.rc } : {}),
+		...(o?.bad ? { bad: o.bad } : {}), ...(o?.why ? { why: o.why } : {}), ...(o?.note ? { note: scrubLog(o.note) } : {}), ...(o?.step ? { step: o.step } : {}) };
+	let r;
+	try { r = cloudPost(hmacSha256, id, 'ops', now(), body, '/tmp', 10, keep?.us); } catch (e) {}
+	if (!r?.ok) { opsDown = true; log('维护操作上报没发出去（' + k + ' ' + st + '：' + (r?.error ?? '连不上云端') + '），这次操作后面的中间节点不再上报'); }
+}
+
 // 一键修复：补装缺的组件 → 重启一点守护 → 升级程序（没装上就补装，装着就重启）→ 马上检查升级 → 再自检一次。每一步记下结果
-function repairRun() {
+// src：谁发起的（路由器后台 luci、命令行 cli），随维护操作上报
+function repairRun(src) {
 	ensureDirs();
 	const j = { st: 'run', at: now(), pid: myPid(), steps: [] };
-	const step = (k, ok, msg) => { push(j.steps, { k, ok, msg }); writeJson(tmp('repair.json'), j); };
+	const step = (k, ok, msg) => { push(j.steps, { k, ok, msg }); writeJson(tmp('repair.json'), j); opsNote('repair', 'step', { src, step: { k, ok, msg } }); };
 	writeJson(tmp('repair.json'), j);
+	opsNote('repair', 'start', { src });
 	// 1 组件：后台补装正在跑就等它（最多 10 分钟）；网页服务装着时 dep-fix 会补上配置、重启它（页面会断一下）
 	for (let i = 0; i < 120; i++) { const p = trim(fs.readfile(cfg.depLock) ?? ''); if (p == '' || !exists('/proc/' + p)) break; sleepS(5); }
 	const miss = filter([ 'mqtt', 'web', 'usign', 'udp' ], k => !compHas(k));
 	const out = tmp('repair-dep.json');
 	fs.unlink(out);
 	system(sprintf('%s --out %s --note %s mqtt web usign udp >/dev/null 2>&1 </dev/null', shq(cfg.depFix), shq(out), shq(etc('install.json'))));
-	const r = readJson(out, null), bad = filter([ 'mqtt', 'web', 'usign', 'udp' ], k => !compHas(k));
-	if (!length(miss) && !length(bad)) step('comp', true, '组件都在');
-	else if (!length(bad)) step('comp', true, '已补装' + join('、', map(miss, k => COMP_NAME[k])));
-	else step('comp', false, (r?.net === 0 ? '连不上软件源，' : '') + '还缺' + join('、', map(bad, k => COMP_NAME[k])) +
-		(index(bad, 'web') >= 0 ? '（小程序在家管理用不了，建议重新安装）' : '（不影响主要功能）'));
+	const r = readJson(out, null), bad0 = filter([ 'mqtt', 'web', 'usign', 'udp' ], k => !compHas(k));
+	// 别处正在补装（dep-fix 上一轮没完、或 UDP 组件正由 socket-fix 装着）：算进行中，不算缺
+	const dp = trim(fs.readfile(cfg.depLock) ?? ''), depBusy = r == null && dp != '' && exists('/proc/' + dp);
+	const going = filter(bad0, k => depBusy || r?.r?.[k]?.busy), bad = filter(bad0, k => index(going, k) < 0);
+	if (!length(miss) && !length(bad0)) step('comp', true, '需要的组件都在');
+	else if (!length(bad0)) step('comp', true, '已补装' + join('、', map(miss, k => COMP_NAME[k])));
+	else if (!length(bad)) step('comp', null, join('、', map(going, k => COMP_NAME[k])) + '正在后台补装，装好后自动可用');
+	else step('comp', false, (r?.net === 0 ? '网络不通，' : '') + '还缺' + join('、', map(bad, k => COMP_NAME[k])) +
+		(index(bad, 'web') >= 0 ? '（小程序在家管理用不了，建议重新安装）' : r?.net === 0 ? '（联网后会自动补）' : '（不影响主要功能）') +
+		(length(going) ? '；' + join('、', map(going, k => COMP_NAME[k])) + '正在后台补装' : ''));
 	// 2 重启一点守护
 	system('/etc/init.d/doti restart >/dev/null 2>&1');
 	step('restart', true, '已重启一点守护');
 	// 3 升级程序
 	if (updaterVersion() == '') system(sprintf('sh %s 1 >/dev/null 2>&1 </dev/null', shq(cfg.updFix)));
-	if (updaterVersion() == '') step('updater', false, '升级程序没装上，建议重新安装');
-	else { system(cfg.updInitd + ' restart >/dev/null 2>&1'); step('updater', true, '升级程序 ' + updaterVersion() + ' 已重启'); }
+	if (updaterVersion() == '') step('updater', false, '自动升级没装上，建议重新安装');
+	else { system(cfg.updInitd + ' restart >/dev/null 2>&1'); step('updater', true, '自动升级正常'); }
 	// 4 马上检查升级：交给升级程序（同小程序的「马上检查升级」，有新版本就装、不等凌晨）
-	if (updaterVersion() != '') { writeText(tmp('upd.now'), '' + now()); step('upgrade', true, '已让升级程序马上检查升级'); }
+	if (updaterVersion() != '') { writeText(tmp('upd.now'), '' + now()); step('upgrade', true, '已检查有没有新版本'); }
 	// 5 等服务起来再自检一次
 	sleepS(15);
 	const id = identity();
@@ -1383,23 +1475,47 @@ function repairRun() {
 	j.hc = h; j.st = 'done'; j.end = now();
 	step('hc', !!h && !length(h.bad ?? []), !h ? '自检没做成' : length(h.bad ?? []) ? '自检还有 ' + length(h.bad) + ' 项问题' : '自检各项正常');
 	log('路由器后台：一键修复做完' + (h && length(h.bad ?? []) ? '，自检还有问题：' + join('、', h.bad) : ''));
+	opsNote('repair', 'done', { src, rc: 0, bad: !h ? null : h.bad });
 	return 0;
 }
 
-// 重新安装：下载官网的一键安装脚本再装一遍（设置、家长、编号都保留）。日志 /tmp/doti-reinstall.log，退出码写进进度
-function reinstallRun() {
+// 重新安装：下载官网的一键安装脚本再装一遍（设置、家长、编号都保留）。日志 /tmp/doti-reinstall.log，退出码写进进度。
+// 已是最新版本时安装脚本不重装主程序、只检查并补齐组件：进度里记下装之前（from）和装之后（to）的版本，页面据此如实说明
+function pkgVersion() { return trim(fs.readfile(cfg.sys + '/usr/share/doti/version') ?? ''); }
+// 没装成的原因：安装脚本自己的提示（[一点守护] 开头）里最后一条 ✗ 行，没有就取最后一条提示；去掉前缀，最多 160 字节
+function reinstallWhy(lg) {
+	const ls = filter(split(fs.readfile(lg) ?? '', '\n'), l => index(l, '[一点守护]') == 0);
+	let w = '';
+	for (let l in ls) { const t = trim(substr(l, length('[一点守护]'))); if (index(t, '✗') == 0) w = trim(substr(t, length('✗'))); }
+	if (w == '' && length(ls)) w = trim(substr(ls[length(ls) - 1], length('[一点守护]')));
+	if (length(w) <= 160) return w;
+	let i = 160;
+	while (i > 0 && (ord(w, i) & 0xC0) == 0x80) i--;
+	return substr(w, 0, i) + '…';
+}
+function reinstallRun(src) {
 	ensureDirs();
-	const j = { st: 'run', at: now(), pid: myPid(), steps: [] };
+	const j = { st: 'run', at: now(), pid: myPid(), steps: [], from: VERSION };
 	writeJson(tmp('reinstall.json'), j);
+	opsNote('reinstall', 'start', { src });
 	const f = '/tmp/doti-reinstall.sh', lg = getenv('DOTI_REINSTALL_LOG') || '/tmp/doti-reinstall.log';
 	let got = false;
-	for (let u in REINSTALL_URLS) if (system(sprintf('wget -q -T 30 -O %s %s >/dev/null 2>&1', shq(f), shq(u))) == 0 && (fs.stat(f)?.size ?? 0) > 1000) { got = true; break; }
+	// DOTI_REINSTALL_URL 只供发版回归测试（配合安装脚本的 DOTI_TAG、DOTI_MIRRORS 装测试包）；平时不设，从开源仓库下载。
+	// 只能由本机 root 在命令行设置：云端远程命令只走固定的业务操作，路由器后台只能执行权限清单里的固定命令，都设不了环境变量
+	const urls = getenv('DOTI_REINSTALL_URL') ? [ getenv('DOTI_REINSTALL_URL') ] : REINSTALL_URLS;
+	for (let u in urls) if (system(sprintf('wget -q -T 30 -O %s %s >/dev/null 2>&1', shq(f), shq(u))) == 0 && (fs.stat(f)?.size ?? 0) > 1000) { got = true; break; }
+	// 重装会换掉主程序、重启服务（进程可能被杀）：正式执行前先上报，装完的新版本走它自己的上报流程
+	opsNote('reinstall', 'pre', { src, rc: got ? 0 : -1 });
 	if (!got) { j.st = 'done'; j.rc = -1; j.end = now(); writeJson(tmp('reinstall.json'), j); log('路由器后台：重新安装没下载到安装脚本'); return 1; }
 	const rc = system(sprintf('cd /tmp && sh %s > %s 2>&1 </dev/null', shq(f), shq(lg)));
 	fs.unlink(f);
 	// 安装时主程序会被换掉、服务重启：进度文件在内存盘，照写
-	j.st = 'done'; j.rc = rc; j.end = now();
+	j.st = 'done'; j.rc = rc; j.end = now(); j.to = pkgVersion();
+	// 没装成：原因进进度（页面标题用）和上报，别写成「同版本，只检查组件」像是成功了
+	if (rc != 0) j.why = reinstallWhy(lg);
 	writeJson(tmp('reinstall.json'), j);
+	opsNote('reinstall', 'done', { src, rc, ...(rc != 0 && j.why ? { note: j.why } : {}),
+		step: { k: 'ver', ok: rc == 0, msg: rc != 0 ? '没装成：' + (j.why || '原因见 /tmp/doti-reinstall.log') : j.from + (j.to == j.from ? '（同版本，只检查组件）' : ' → ' + (j.to || '?')) } });
 	return 0;
 }
 // 重新安装的日志：只要安装脚本自己的提示（[一点守护] 开头），最多 40 行
@@ -1414,19 +1530,25 @@ function reinstallLog() {
 function byeSource(source) { return index([ 'luci', 'cli', 'package-manager', 'unknown' ], source) >= 0 ? source : 'unknown'; }
 function reportBye(phase, b) {
 	const id = readJson(etc('identity.json'), null);
-	if (!id?.registered || !id?.key || !id?.id) return;
+	if (!id?.registered || !id?.key || !id?.id) { log('卸载：还没在云端登记，不上报（' + phase + '）'); return; }
 	const body = { phase, source: b.source, why: b.why ?? [], note: b.note ?? '' };
 	let r;
-	try { r = cloudPost(hmacSha256, id, 'uninstall', now(), body, '/tmp', 2); } catch (e) {}
+	// 先记一行：卸载脚本只等几秒，超时被结束时后面那行不会出现，有这行才看得出是发了没等到结果
+	log('卸载：正在告诉云端（' + phase + '）');
+	// 卸载前上报（before-remove）在卸载脚本里后台跑，脚本最多等 3 秒、不掐断，这里自己给足 6 秒
+	try { r = cloudPost(hmacSha256, id, 'uninstall', now(), body, '/tmp', phase == 'before-remove' ? 6 : 2); } catch (e) {}
 	log(r?.ok ? '卸载：已告诉云端（' + phase + '）' : '卸载：没连上云端，照样卸载');
 }
 // 反馈随后台任务传递，忙碌时不覆盖正在进行的卸载信息，也不在界面请求中等待网络。
 function uninstall(why, note, source) {
 	const w = [];
 	for (let x in split(why ?? '', ',')) if (index(BYE_WHY, x) >= 0 && index(w, x) < 0) push(w, x);
-	const b = { why: w, note: cleanText(note ?? '', 200), source: byeSource(source ?? 'cli') };
+	// 补充说明是家长自由填写的：去掉 MAC 地址和「密码=…」这类值再存、再上报
+	const b = { why: w, note: scrubLog(cleanText(note ?? '', 200)), source: byeSource(source ?? 'cli') };
 	const pm = cfg.pm || (exists('/bin/opkg') ? 'opkg' : 'apk');
-	const cmd = pm == 'opkg' ? 'opkg remove doti-kids-router doti-kids-router-updater' : 'apk del doti-kids-router doti-kids-router-updater';
+	// 先卸主程序，卸成功了才卸升级程序：主程序的卸载脚本还原失败会中止卸载，这时升级程序要留着，在线升级照常
+	// apk 删已装包不依赖软件源索引：--no-network 免得卸载去直连官方源拉索引（几分钟），失败才联网兜底
+	const cmd = pm == 'opkg' ? '(opkg remove doti-kids-router && opkg remove doti-kids-router-updater)' : '((apk del --no-network doti-kids-router || apk del doti-kids-router) && (apk del --no-network doti-kids-router-updater || apk del doti-kids-router-updater))';
 	return jobStart('uninstall', sprintf('uninstall-run %s %s', shq(cmd), shq(sprintf('%J', b))));
 }
 function uninstallRun(cmd, feedback) {
@@ -1435,15 +1557,22 @@ function uninstallRun(cmd, feedback) {
 	let b = {};
 	try { b = json(feedback ?? '{}'); } catch (e) {}
 	if (type(b) != 'object') b = {};
+	// 刚解绑会换新编号，后台几秒后才登记好：先等它登记（最多 10 秒），不然发起、完成都报不上去；连不上云端就照常往下卸
+	for (let i = 0; i < 10 && !readJson(etc('identity.json'), null)?.registered; i++) sleepS(1);
+	// 卸载命令会删掉云端地址文件：先把身份和地址取好，「完成」上报用（要在等登记之后取，不然存下的是未登记的身份）
+	const keep = opsKeep();
 	b.source = byeSource(b.source); b.at = j.at; b.pid = j.pid;
 	writeJson(etc('bye.json'), b);
 	try {
 		reportBye('requested', b);
+		// 卸载会删掉主程序：正式执行前先上报（已登记才发，删掉后进程还在内存里还能报结果）
+		opsNote('uninstall', 'pre', { src: b.source, why: b.why, note: b.note });
 		sleepS(1);
 		j.rc = system(sprintf('%s > /tmp/doti-uninstall.log 2>&1 </dev/null', getenv('DOTI_UNINSTALL_CMD') || cmd));
 	} catch (e) { j.rc = 1; }
 	fs.unlink(etc('bye.json'));
 	j.st = 'done'; j.end = now(); writeJson(tmp('uninstall.json'), j);
+	opsNote('uninstall', 'done', { rc: j.rc, src: b.source, why: b.why, note: b.note }, keep);
 	return j.rc == 0 ? 0 : 1;
 }
 
@@ -1510,12 +1639,19 @@ function run() {
 	ensureDirs();
 	// 上次没走正常停止（doti stop 会写 off）就留下了 running：崩溃或被杀（开机时内存盘是空的，不会误报）
 	const crashed = exists(tmp('running')) && !exists(tmp('off'));
+	// 上一个进程留下的：自己存的最近日志、异常退出的原因（启动阶段没接住的异常，见文件末尾 run 的入口）。读完再开始写这次的
+	const prevRing = crashed ? filter(split(fs.readfile(tmp('log-ring.txt')) ?? '', '\n'), l => l != '') : [];
+	const lastExit = crashed ? readJson(tmp('last-exit.json'), null) : null;
+	fs.unlink(tmp('last-exit.json'));
+	ringFile = tmp('log-ring.txt'); ringT = [];
 	fs.unlink(tmp('off'));
 	writeText(tmp('running'), '1');
+	if (getenv('DOTI_FAIL_START')) die('DOTI_FAIL_START');   // 测试开关：启动阶段出异常
 	let id = identity();
 	let c = loadConf(id);
 	if (!length(c.nets)) { log('没有孩子网络（/etc/doti/nets.json），退出'); return 1; }
 	writeAddr(c);
+	holdStep();
 	// 硬件指纹（出厂 MAC 的哈希，重刷不变）：发现接口带上，家长手机认出是不是以前那台（恢复用）
 	const hw = hwHash();
 	if (hw) writeText(tmp('hw'), hw);
@@ -1528,14 +1664,19 @@ function run() {
 	freeIps = freeIpList({ freeIps: split(trim(fs.readfile(etc('free-ips')) ?? ''), '\n') });
 	setApplied(seen);
 	log('启动 ' + VERSION + '，编号 ' + id.code);
-	// 崩溃的现场在上一个进程的日志里：从系统日志取它最后几行（这次启动那行之前的）；取不到就只附这次的
+	// 崩溃的现场在上一个进程的日志里：从系统日志取它最后几行（这次启动那行之前的），和自动上传一样认一点守护自己的行，
+	// 包括 procd 转进来的标准错误 doti[进程号]（没接住的异常和调用链在这里）；系统日志里一行都没有（被别的程序刷掉了）就用自己存的。
+	// 最后附一行退出原因：有异常记录就写异常，没有就是被信号结束的（段错误、内存不够、被别的程序杀掉）
 	if (crashed) {
 		let pre = null;
 		try {
-			const ls = filter(split(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null | grep " doti: " | tail -12'), '\n'), l => l != '');
+			const ls = filter(split(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null | tail -600'), '\n'), diagOwn);
 			pre = [];
-			for (let i = 0; i < length(ls) - 1; i++) push(pre, ls[i]);   // 最后一行是这次的「启动」
+			for (let i = length(ls) > 13 ? length(ls) - 13 : 0; i < length(ls) - 1; i++) push(pre, ls[i]);   // 最后一行是这次的「启动」
 		} catch (e) { pre = null; }
+		if (!length(pre ?? [])) { pre = []; for (let l in prevRing) push(pre, '（自存）' + l); }
+		push(pre, lastExit ? '上次退出：' + (lastExit.err ?? '?') + (lastExit.chain ? '；调用链：' + lastExit.chain : '')
+			: '上次退出：没留下异常记录，多半是被信号结束（段错误、内存不够、被别的程序杀掉）');
 		// 升级程序看门狗重启的（卡住了）和自己崩溃的分开记：看门狗今天放开网络的次数比上次见到的多了，就是卡住
 		let stall = false;
 		try {
@@ -1546,7 +1687,7 @@ function run() {
 			}
 		} catch (e) { stall = false; }
 		if (stall) errNote('stall', '管控程序卡住了 10 分钟以上，看门狗放开网络并重启了它', pre && length(pre) ? pre : null, true);
-		else errNote('crash', '上次管控程序没有正常退出（崩溃或被杀），已重新启动', pre && length(pre) ? pre : null, true);
+		else errNote('crash', lastExit ? '上次管控程序异常退出（' + (lastExit.err ?? '?') + '），已重新启动' : '上次管控程序没有正常退出（崩溃或被杀），已重新启动', pre && length(pre) ? pre : null, true);
 	}
 	// 每一步出错都只记下、不让整个程序退出（原来出异常就整个退出，靠 procd 拉起，一小时内超过 5 次就不再拉）；
 	// 卡住了由升级程序的看门狗放开网络、重启
@@ -1655,8 +1796,10 @@ function stop() {
 
 // 卸载前尽力告诉云端一声（主程序包卸载脚本里调，限时几秒，失败不影响卸载）：
 // 已登记才发；升级程序正在装包（拿着它的锁）说明是升级不是卸载，不发
+// 升级不报：opkg 升级时卸载脚本带 upgrade 参数已经跳过，apk 升级不跑卸载脚本；升级程序正在装包时有它的 state.json，也当升级。
+// 不看升级程序的锁：它每次报到也拿这把锁，刚装好的路由器报到勤，会把真卸载误当升级、悄悄不报
 function bye() {
-	if (exists((getenv('DOTI_UPD_TMP') || '/tmp') + '/doti-updater.lock')) return 0;
+	if (exists(cfg.updDir + '/state.json')) { log('卸载前上报：升级程序正在装包，当成升级，不报'); return 0; }
 	const b = readJson(etc('bye.json'), null);
 	fs.unlink(etc('bye.json'));
 	// 仅继承本次仍在运行的卸载任务，失败残留、重启前记录和旧格式不归因给专用入口。
@@ -1667,7 +1810,16 @@ function bye() {
 }
 
 const cmd = ARGV[0];
-if (cmd == 'run') exit(run());
+if (cmd == 'run') {
+	// 启动阶段（进循环之前）的异常没人接：记下原因和调用链再退出，procd 拉起的下一个进程随崩溃一起报上去
+	let rc = 1;
+	try { rc = run(); }
+	catch (e) {
+		try { writeJson(tmp('last-exit.json'), { at: time(), err: substr(type(e) == 'object' ? (e.type ?? 'Error') + ': ' + (e.message ?? '') : '' + e, 0, 200), chain: errChain(e) }); } catch (x) {}
+		warn(sprintf('%s\n', type(e) == 'object' ? (e.message ?? '') + '\n' + errChain(e) : '' + e));
+	}
+	exit(rc);
+}
 else if (cmd == 'init') { ensureDirs(); print(identity().code + '\n'); exit(0); }
 else if (cmd == 'id') { print(identity().id + '\n'); exit(0); }
 else if (cmd == 'info') { const x = info(); try { luciNote(x); } catch (e) {} print(sprintf('%J\n', x)); exit(0); }
@@ -1677,12 +1829,12 @@ else if (cmd == 'bell') exit(bell());
 else if (cmd == 'unbind') exit(unbind(ARGV[1] == '--remote'));
 else if (cmd == 'bye') exit(bye());
 else if (cmd == 'reopen') exit(reopen());
-else if (cmd == 'repair') exit(jobStart('repair', 'repair-run'));
-else if (cmd == 'repair-run') exit(repairRun());
-else if (cmd == 'reinstall') exit(jobStart('reinstall', 'reinstall-run'));
-else if (cmd == 'reinstall-run') exit(reinstallRun());
+else if (cmd == 'repair') exit(jobStart('repair', 'repair-run ' + shq(byeSource(ARGV[1] ?? 'cli'))));
+else if (cmd == 'repair-run') exit(repairRun(byeSource(ARGV[1] ?? 'cli')));
+else if (cmd == 'reinstall') exit(jobStart('reinstall', 'reinstall-run ' + shq(byeSource(ARGV[1] ?? 'cli'))));
+else if (cmd == 'reinstall-run') exit(reinstallRun(byeSource(ARGV[1] ?? 'cli')));
 else if (cmd == 'uninstall') exit(uninstall(ARGV[1], ARGV[2], ARGV[3]));
 else if (cmd == 'uninstall-run') exit(uninstallRun(ARGV[1], ARGV[2]));
 else if (cmd == 'restore') exit(restore());
 else if (cmd == 'byeinfo') { print(sprintf('%J\n', byeInfo())); exit(0); }
-else { warn('用法：doti run | init | id | info | status | stop | bell | unbind | bye | reopen | repair | reinstall | uninstall [原因,…] [补充] | restore | byeinfo\n'); exit(2); }
+else { warn('用法：doti run | init | id | info | status | stop | bell | unbind | bye | reopen | repair [来源] | reinstall [来源] | uninstall [原因,…] [补充] | restore | byeinfo\n'); exit(2); }
