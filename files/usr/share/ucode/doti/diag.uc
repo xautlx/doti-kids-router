@@ -5,7 +5,7 @@
 // 另有：取日志（只要一点守护自己的标签）、清理（MAC、密码）、异常的调用链。都是纯函数，状态由调用方读写（/etc/doti/diagup.json）
 'use strict';
 
-export const LINES = 200, LINE_MAX = 240, BODY_MAX = 16384, PER_DAY = 5, TRIES = 3, RETRY = 600, BIND_WAIT = 120;
+export const LINES = 200, LINE_MAX = 240, BODY_MAX = 16384, PER_DAY = 5, TRIES = 3, RETRY = 600, RETRY1 = 60, BIND_WAIT = 120;
 export const WIN_NEW = 30 * 86400, WIN_UPG = 7 * 86400;
 export const TRIGS = ['install', 'bind', 'hc'];
 
@@ -99,13 +99,13 @@ export function due(st, o) {
 	return [st, null];
 };
 
-// 记下这次的结果。ok：云端收下了（r 是回包，带云端时间 now、可能带 stop）；不 ok 时 tries 加一，3 次后这一次就算了（当成传过，不再试）。
+// 记下这次的结果。ok：云端收下了（r 是回包，带云端时间 now、可能带 stop）；不 ok 时 tries 加一（1 分钟、10 分钟后再试），3 次后这一次就算了（当成传过，不再试）。
 // last：这份里最后一行（传成功才记，下一份从它后面接着传；这份一行都没有就不动）
 export function done(st, o, trig, ok, r, last) {
 	st = { ...(st ?? {}) };
 	const tr = o.tries[trig] ?? { n: 0, next: 0 };
 	if (!ok) {
-		tr.n++; tr.next = o.m + RETRY; o.tries[trig] = tr;
+		tr.n++; tr.next = o.m + (tr.n == 1 ? RETRY1 : RETRY); o.tries[trig] = tr;   // 第一次多半是刚重启过 DNS、网络：1 分钟后再试，之后 10 分钟
 		if (tr.n < TRIES) return st;
 	}
 	delete o.tries[trig];

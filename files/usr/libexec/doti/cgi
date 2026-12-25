@@ -15,7 +15,7 @@ import { ready as portReady, settle as portSettle, supported as portSupported } 
 import { make as accountMake } from 'doti.account';
 import { chain as diagChain, pick as diagPick } from 'doti.diag';
 import { keyState, snapshotDiff, snapshotOf } from 'doti.remote';
-import { adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, enabledOf, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
+import { adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, enabledOf, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword, usableRadio } from 'doti.wifi';
 
 const OPS = opsMake({ settings: { defaults, merge: settingsMerge }, store: { etc, readJson, withLock, writeJson },
 	wifi: { apply: wifiApply, bins: wifiBins, cmdsDisabled, cmdsKey, cmdsParent, adminSsid, parentTargets, parentIfaces, validPassword, ifacesOf, kidNet, load: wifiLoad, state: wifiState },
@@ -173,7 +173,8 @@ H.claim = (c) => {
 	const on = filter(type(want) == 'array' ? want : [], k => index(keys, k) >= 0);
 	if (type(want) != 'array' || (rs ? length(want) > 0 && !length(on) : !length(on))) return fail('BAD_REQUEST');
 	const wb = wifiBins(), o = wifiLoad(wb), ifs = parentTargets(o, c.id.code);
-	if (!length(ifs)) return fail('NO_WIFI');
+	// 找不到家长 WiFi：有能用的射频就是配置坏了，照旧报错；路由器根本没有能建热点的无线（软路由），不设家长 WiFi、照常绑定
+	if (!length(ifs) && usableRadio(o)) return fail('NO_WIFI');
 	const r = withLock(() => {
 		if (length(parentsList().parents)) return [null, 'CLAIMED'];
 		const list = listClaim(emptyList(), c.who, cleanText(b.nick, NAME_MAX), cleanAvatar(b.avatar), c.now)[0];
@@ -216,7 +217,7 @@ H.claim = (c) => {
 	wifiApply(wb, cmds);
 	rootFollow(b.password, sha256);
 	if (code != c.id.code) mark('register');
-	return ok({ ssid: adminSsid(code), code, on, parents: toPublic(r[0][0], c.who) });
+	return ok({ ssid: adminSsid(code), code, on, parents: toPublic(r[0][0], c.who), ...(length(ifs) ? {} : { noWifi: true }) });
 };
 
 // ---------- 网口绑定 ----------
@@ -536,13 +537,13 @@ H.wifi = (c) => {
 			for (let x in cmdsDisabled(ifacesOf(o, kidNet(k)), true)) push(cmds, x);
 		}
 		const ifs = parentTargets(o, code);
-		if (!length(ifs)) return fail('NO_WIFI');
+		if (!length(ifs) && usableRadio(o)) return fail('NO_WIFI');
 		for (let x in cmdsParent(ifs, q.password, code)) push(cmds, x);
 		wifiApply(b, cmds);
 		rootFollow(q.password, sha256);
 		OPS.pwStamp(code, c.now);
 		mark('report');
-		return ok({ ssid: adminSsid(code) });
+		return ok({ ssid: adminSsid(code), ...(length(ifs) ? {} : { noWifi: true }) });
 	}
 	// 换孩子 WiFi 密码：带 password 就用它（家长自己输或手机随机生成），不带由路由器随机生成 8 位数字
 	if (q.op == 'regen') {

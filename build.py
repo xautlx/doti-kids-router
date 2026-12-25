@@ -2,6 +2,11 @@
 """打包路由器端：先打升级程序 dist/doti-kids-router-updater_<版本>-1_all.ipk，再打主程序 dist/doti-kids-router_<版本>-1_all.ipk。
 加 --apk 再打 OpenWrt 25.x 用的 dist/doti-kids-router-updater-<版本>-r1.apk、dist/doti-kids-router-<版本>-r1.apk（要 apk-tools 3 的 apk mkpkg）。
 
+用法：
+  python3 build.py         # 打 ipk
+  python3 build.py --apk   # 再打 apk
+可复现：同一份代码打出的文件相同，可以和 Releases 里的 SHA256SUMS 比对；打 v<版本> 标签时 GitHub Actions 自动打包发布。
+
 纯脚本包，不需要 OpenWrt SDK；版本号取自 files/usr/sbin/doti 的 VERSION。
 局域网接口的 /www-doti/{pub,admin}/doti/<接口> 是指向 /usr/libexec/doti/cgi 的符号链接，在这里生成。
 升级程序包放进主程序的 /usr/share/doti/doti-updater.ipk（apk 包里放 doti-updater.apk），主程序服务启动时没装就补装。

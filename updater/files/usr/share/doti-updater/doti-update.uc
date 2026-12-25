@@ -3,7 +3,7 @@
 'use strict';
 import * as fs from 'fs';
 
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const PKG = 'doti-kids-router', UPKG = 'doti-kids-router-updater';
 const cfg = {
 	dir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
@@ -432,7 +432,26 @@ function installed() {
 	const m = pm() == 'apk'
 		? match(sh(cfg.apk + ' list -I ' + PKG + ' 2>/dev/null'), regexp('(^|\n)' + PKG + '-([0-9][0-9A-Za-z.~+_]*)-r[0-9]+ '))
 		: match(sh(cfg.opkg + ' status ' + PKG + ' 2>/dev/null'), /Version: ([0-9A-Za-z.~+-]+)/);
-	return m ? replace(m[length(m) - 1], /-[0-9]+$/, '') : mainVersion();
+	return m ? replace(m[length(m) - 1], /-r?[0-9]+$/, '') : mainVersion();
+}
+// 现在的主程序版本：以程序文件里写的版本为准。第三方软件源（Kwrt 等）重新打包时包版本可能带自己的修订号（2.4.4-r8），
+// 甚至和内容对不上；报到、领下载信息、判断要不要升级都看它。包管理器的版本只用来判断升级时包装上没有、有没有半装。
+// 例外是半装（包数据库还是旧的、程序文件已是没装好的目标，文件版本没体检过）：沿用半装前的版本，
+// 回滚依据、报到、下一次升级的旧版本都照它，等修复版装上。半装在回滚时确认，记进 half.json（包号、文件号、半装前版本），
+// 之后补救失败、重试都沿用；包号或文件号一变（装上了别的）就不再算。
+// 2.3.1 以前留下的半装没有 half.json：上次结果是没成功的这个文件版本、包号还是上次的旧版本，也按半装算
+function halfOf() {
+	const h = readJson(F('half.json'), null);
+	return type(h) == 'object' && isVer(h.prev) && h.pkg == installed() && h.file == mainVersion() ? h : null;
+}
+function curVer() {
+	const m = mainVersion(), p = installed();
+	if (!m) return p;
+	if (m == p) return m;
+	const h = halfOf();
+	if (h) return h.prev;
+	const l = readJson(F('last.json'), null);
+	return type(l) == 'object' && l.to == m && l.result != 'ok' && isVer(l.prev) && p == l.prev ? l.prev : m;
 }
 
 // apk 装本地包也会先下载全部软件源索引（官方源在国内要一两分钟），先不联网装，缺依赖再联网
@@ -606,7 +625,7 @@ function ramOk(st) { if (!st?.ram) return false; return st.ram.version == st.pre
 // 记下的当前版本下载信息（验签过、版本对得上才算）
 function curInfo(v) {
 	const x = readKey(F('cur-info.json')), o = x ? signed(x) : null;
-	return o && o.pkg == PKG && pkgOf(o) && o.version == (v ?? installed()) ? o : null;
+	return o && o.pkg == PKG && pkgOf(o) && o.version == (v ?? curVer()) ? o : null;
 }
 // 写不上不挡升级收尾：旧的下载信息版本对不上就不算数，报到时 haveCurrent 为假、云端补发
 function saveCurInfo(x) {
@@ -782,7 +801,8 @@ function netWorse(base) {
 // 不拿系统时间比：校时（前拨、后拨、没有 RTC）不影响判断。常驻程序活着 = 体检期间亲眼看到状态文件变了至少两次（和体检开始时看到的不同），
 // 放行前最近一次变化还要在最近 1 分钟内（体检时间短于 2 分钟时取它的一半；先写了两次、后来卡住的不算）。等多久按睡了几步算（cfg.wait 秒），也不受改时间影响
 const HC_FRESH = 60;
-function health(ver, base) {
+// pkgVer：旧包原样留着时（第三方包号和程序号不同），包管理器那边按升级前的包号核对；其余都按 ver 严格核对
+function health(ver, base, pkgVer) {
 	const steps = max(1, int(cfg.wait * 1000 / cfg.step)), fresh = max(2, int(min(HC_FRESH, cfg.wait / 2) * 1000 / cfg.step));
 	const m0 = mtime(cfg.run + '/status.json');
 	let why = '', last = m0, changes = 0, at = -1, warned = false;
@@ -792,7 +812,7 @@ function health(ver, base) {
 		if (holdOn() && rulesOn()) { if (!warned) { warned = true; logWarn('试运行期间规则表又出现了（主程序不认暂停），再删掉'); } dropTables(); }
 		const m = mtime(cfg.run + '/status.json');
 		if (m != last) { last = m; changes++; at = i; }
-		if (installed() != ver || mainVersion() != ver) return '装上的版本不对';   // 装包已经结束，版本不对不会自己变好：不用等
+		if (installed() != (pkgVer ?? ver) || mainVersion() != ver) return '装上的版本不对';   // 装包已经结束，版本不对不会自己变好：不用等
 		else if (trim(fs.readfile(cfg.run + '/confirm') ?? '') != ver) why = '新版本没有自检通过';
 		else if (changes < 2 || i - at > fresh) why = '常驻程序状态没在更新';
 		else why = netWorse(base);
@@ -845,7 +865,7 @@ function stepLines() {
 function sceneSave(prev, to, res, reason) {
 	const n = netState(), age = mtime(cfg.run + '/status.json') ? now() - mtime(cfg.run + '/status.json') : -1;
 	const lines = [
-		sprintf('升级现场：%s → %s，结果 %s；升级程序 %s，主程序现在 %s', prev, to, res, VERSION, installed() || '?'),
+		sprintf('升级现场：%s → %s，结果 %s；升级程序 %s，主程序现在 %s%s', prev, to, res, VERSION, curVer() || '?', installed() != mainVersion() ? '（包管理器 ' + (installed() || '?') + '、程序文件 ' + (mainVersion() || '?') + '）' : ''),
 		'原因：' + (reason ?? ''),
 		sprintf('管控程序状态：%s；管控规则：%s', age < 0 ? '没有状态文件' : age + ' 秒前更新', rulesOn() ? '在' : '不在（网络已放开）'),
 		net0 ? sprintf('升级前：用到的射频没起来 %s，没用到的没起来 %s，孩子网桥 %s', nl(net0.down), nl(net0.other), nl(net0.br)) : '升级前：没记',
@@ -855,7 +875,7 @@ function sceneSave(prev, to, res, reason) {
 		...map(lastN(filter(split(sh('logread 2>/dev/null | tail -n 400'), '\n'), x => match(x, / doti(-[a-z]+)?(\[[0-9]+\])?: /)), 120), x => scrub(substr(x, 0, 240)))
 	];
 	const sys = sprintf('闪存剩 %sKB · 内存可用 %sKB', freeKB() ?? '?', memoryKB() ?? '?');
-	writeJson(F('scene.json'), { to, at: now(), sent: false, n: 0, body: { trig: 'upgrade', ver: installed() || prev, hc: { bad: [], opt: [] }, sys, lines } });
+	writeJson(F('scene.json'), { to, at: now(), sent: false, n: 0, body: { trig: 'upgrade', ver: curVer() || prev, hc: { bad: [], opt: [] }, sys, lines } });
 }
 // 传现场：最多试 3 次（报到成功后各试一次），传上去或试满就不再传
 function sceneUp() {
@@ -895,6 +915,7 @@ function result(prev, to, res, reason) {
 	const rec = { prev, to, result: res, reason: reason ?? '', at: now(), sent: false, steps: map(steps, x => ({ s: x.s, ok: x.ok, ...(x.n > 1 ? { n: x.n } : {}), ...(x.rc != null ? { rc: x.rc } : {}), ...(x.d ? { d: x.d } : {}) })), ...(length(badMem) ? { badTodo: badMem } : {}) };
 	const ok = writeJsonSafe(F('last.json'), rec);
 	if (!ok) { uerr('step'); logErr('升级结果没写上（闪存满或只读）'); }
+	if (res == 'ok') fs.unlink(F('half.json'));   // 装好了：半装记录作废
 	log(sprintf('升级 %s → %s：%s%s', prev, to, res, reason ? '（' + reason + '）' : ''));
 	if (res != 'ok') { try { sceneSave(prev, to, res, reason); sceneUp(); } catch (e) { log('升级现场没记上：' + e); } }
 	return ok;
@@ -936,17 +957,26 @@ function noStart(prev, to, why, st) {
 	return finalResult(prev, to, 'fail', why + '，没启动管控，' + openTxt(), st);
 }
 function rollback(prev, to, why, st) {
+	// 包管理器里还是升级前的那个包（第三方包的版本号可能和内容对不上：和升级开始时记下的包版本比）
+	const pkgOld = () => installed() == prev || (st?.prevPkg != null && installed() == st.prevPkg);
+	// 升级前的程序文件版本（升级前就半装着时不是 prev）：文件和它比才知道这次升级动没动过文件
+	const fileOld = st?.prevFile ?? prev;
 	// 新版本根本没装上（版本号还是旧的，比如断电在装包前、包管理器一直被占）：不算新版本坏，不记坏版本，以后还能再装
 	// 装坏的两形态都记：包管理器装上了（installed != prev），或半装（文件被新版本覆盖、数据库还是旧的，mainVersion != prev）——
 	// 后者不记的话云端还会再推同版本、再半装坏一次；断电在装包前（两个都对）才是真的没装上，不记、以后还能再装
-	if (!st?.rbTry) { uerr('rollback'); if (installed() != prev || mainVersion() != prev) markBad(to); }
+	if (!st?.rbTry) {
+		uerr('rollback');
+		if (!pkgOld() || mainVersion() != fileOld) markBad(to);
+		// 这次升级造成了半装（包数据库没变、程序文件变了）：记下这一对版本和半装前的版本，后面补救失败、重试都沿用
+		if (pkgOld() && mainVersion() != fileOld && !writeJsonSafe(F('half.json'), { pkg: installed(), file: mainVersion(), prev, at: now() })) { uerr('step'); logErr('半装记录没写上（闪存满或只读）'); }
+	}
 	holdSet('rollback', HOLD_TRIAL);
 	fs.unlink(cfg.run + '/confirm');
 	stepNote('放开网络', failOpen());
 	// 装包失败时旧版本可能还完整：只重启并体检，不做危险的同版本重装。
 	// 断电也可能停在半装状态（文件被新版本覆盖、包管理器数据库还是旧的）：重装同版本是 no-op 修不了文件、
 	// 强制重装会撤用户网络（见 pkgInstall），半装记进坏版本名单（见下面的 markBad），等云端推更高修复版自愈。
-	const retained = installed() == prev;
+	const retained = pkgOld();
 	// 装包超时被停掉、旧版本已经被动过：先保持放开，5 分钟后再回滚（等包管理器和它的子进程都停下），不在刚杀掉的后面马上装第二次
 	if (!retained && st?.pmTimeout && !st.rbTry) {
 		delete st.pmTimeout; st.rbTry = 1;
@@ -973,10 +1003,12 @@ function rollback(prev, to, why, st) {
 	}
 	// 启动前三样都要对：旧版本装上了（包管理器返回成功、版本号也对）、暂停管控建起来了；任何一样不对都不启动
 	if (!restored) return noStart(prev, to, why + '；' + (pkgTimeout ? '装回旧版本超时' : '装回旧版本失败'), st);
-	if (installed() != prev) return noStart(prev, to, why + '；装回旧版本后版本号不对（现在是 ' + (installed() || '?') + '）', st);
+	// 旧包原样留着：包号可能是第三方的（和升级前记下的比）；真重装过旧包：包号必须就是 prev
+	const keptPkg = retained && st?.prevPkg != null && installed() == st.prevPkg ? st.prevPkg : null;
+	if (retained ? !pkgOld() : installed() != prev) return noStart(prev, to, why + '；装回旧版本后版本号不对（现在是 ' + (installed() || '?') + '）', st);
 	if (!holdSet('rollback', HOLD_TRIAL)) return noStart(prev, to, why + '；暂停管控的标记写不上', st);
 	stepNote('启动管控', mainStart() == 0);
-	const w = health(prev, st?.net0);
+	const w = health(prev, st?.net0, keptPkg);
 	stepNote('回滚后体检', !w, w ? { d: w } : null);
 	if (retained) why += '；未重装原版本，仅尝试恢复服务';
 	// 回滚后只是 WiFi 还没起来：管控程序自己是好的，停掉它也救不了 WiFi，照常运行；
@@ -1001,8 +1033,10 @@ function whyNot(o) {
 	if (!o) return '升级信息验签不过';
 	if (o.pkg != PKG) return '不是主程序的包';
 	if (!pkgOf(o)) return '这个版本没有 ' + ext() + ' 包';
-	if (o.version == installed()) return '已经是目标版本，未重装；需要修复时请使用不同版本的修复包';
-	if (vcmp(o.version, installed()) < 0) return '比已装的版本低（只往高版本升）';
+	if (o.version == curVer()) return '已经是目标版本，未重装；需要修复时请使用不同版本的修复包';
+	if (vcmp(o.version, curVer()) < 0) return '比已装的版本低（只往高版本升）';
+	// 第三方包的包号正好等于目标：包管理器会拒绝同号安装，在下载、停管控之前就挡住，等更高的版本
+	if (o.version == installed() && installed() != curVer()) return '包管理器里已经是这个版本号（第三方软件源的包），同号不重装，等更高版本';
 	if (index(bad(), o.version) >= 0) return '这个版本之前装坏过';
 	if (vcmp(o.version, fs.readfile(F('floor')) ?? '0') < 0) return '低于最低版本';
 	if (o.minVersion && vcmp(o.version, o.minVersion) < 0) return '低于它自己给的最低版本 ' + o.minVersion;   // 所有安装入口都查（遗留、手动排进的待装也算）
@@ -1016,8 +1050,10 @@ function install(o) {
 	stepsReset();
 	const w0 = whyNot(o);
 	if (w0) { log('不装 ' + o.version + '：' + w0); return; }
-	const prev = installed(), p = pkgOf(o), raw = readJson(F('pending.json'), null), rawCur = readJson(F('cur-info.json'), null);
+	const prev = curVer(), prevPkg = installed(), prevFile = mainVersion(), p = pkgOf(o), raw = readJson(F('pending.json'), null), rawCur = readJson(F('cur-info.json'), null);
 	if (o.version == prev) { log('已经是目标版本，未重装；需要修复时请使用不同版本的修复包'); return; }
+	// 半装着开始补救、还没有半装记录（2.3.1 以前留下的，靠上次结果认出来的）：先落成记录，这次补救失败覆盖了上次结果也还认得出
+	if (prevFile && prevFile != prev && !halfOf()) writeJsonSafe(F('half.json'), { pkg: prevPkg, file: prevFile, prev, at: now() });
 	if (!p) { log('这个版本没有 ' + ext() + ' 包，先不升级'); return; }
 	const ci = curInfo(prev), op = ci ? pkgOf(ci) : null;
 	if (!op) { log('没有当前版本的下载信息，先不升级（升了没法回滚），等下次报到取回'); return; }
@@ -1042,7 +1078,7 @@ function install(o) {
 	}
 	fs.unlink(F('dlfail.json'));
 	// 旧版本的签名下载信息（cur）也存进状态：成功收尾途中断电、cur-info 已换成新版本时，回滚还能按它下载旧版本
-	const t0 = now(), st = { prev, to: o.version, at: t0, phase: 'installing', ram: { version: prev, size: op.size, sha256: op.sha256 }, ...(type(raw) == 'object' ? { tgt: raw } : {}), ...(type(rawCur) == 'object' ? { cur: rawCur } : {}) };
+	const t0 = now(), st = { prev, ...(prevPkg != prev ? { prevPkg } : {}), ...(prevFile && prevFile != prev ? { prevFile } : {}), to: o.version, at: t0, phase: 'installing', ram: { version: prev, size: op.size, sha256: op.sha256 }, ...(type(raw) == 'object' ? { tgt: raw } : {}), ...(type(rawCur) == 'object' ? { cur: rawCur } : {}) };
 	st.net0 = net0 = netState();
 	if (length(st.net0.down) || length(st.net0.other)) log('升级前就没起来的射频：' + join('、', [...st.net0.down, ...st.net0.other]) + '（体检不看它们）');
 	if (!savedState(st)) { uerr('fail'); fs.unlink(f); fs.unlink(ramPkg()); fs.unlink(F('state.json')); result(prev, o.version, 'fail', '写不了升级状态文件（闪存满或只读）'); return; }
@@ -1073,7 +1109,7 @@ function install(o) {
 // 升级状态文件坏了：不知道从哪个版本升到哪个版本，不能当成没在升级、也不能清了再装。看现在装着的版本：
 // 试运行体检通过就照常运行；不过就放开网络、暂停管控（只对这个版本），记失败上报，等修复版
 function badState() {
-	const v = installed();
+	const v = curVer();
 	log('升级状态文件坏了：先体检现在装着的 ' + v);
 	if (!holdSet('upgrade', HOLD_TRIAL)) {
 		failOpen();
@@ -1106,7 +1142,7 @@ function finishPending() {
 		if ((st.rbNext ?? 0) - now() > RB_GAP) { st.rbNext = now() + RB_GAP; savedState(st); log('回滚重试时间不对（系统时间改过），按现在重算'); }
 		if (now() < (st.rbNext ?? 0)) { if (!holdOn()) holdSet('rbwait', st.rbNext - now() + 600); return; }
 		if (index(['wait', 'keep'], rollback(st.prev, st.to, st.why ?? '新版本有问题', st)) >= 0) return;
-	} else if (st.phase == 'prepared' && installed() == st.prev) {
+	} else if (st.phase == 'prepared' && (installed() == st.prev || (st.prevPkg != null && installed() == st.prevPkg))) {
 		log(sprintf('上次升级 %s → %s 没收尾，先体检', st.prev, st.to));
 		result(st.prev, st.to, 'fail', '升级准备阶段中断，旧版本未开始替换');
 	} else {
@@ -1135,7 +1171,7 @@ function plan(target) {
 	if (o.minVersion && vcmp(o.version, o.minVersion) < 0) { fs.unlink(F('pending.json')); logErr(sprintf('云端给的 %s 低于它自己给的最低版本 %s，不接', o.version, o.minVersion)); return; }
 	if (o.minVersion && vcmp(o.minVersion, floor) > 0 && !writeSafe(F('floor'), o.minVersion)) { fs.unlink(F('pending.json')); uerr('step'); logErr('最低版本 ' + o.minVersion + ' 没记上（闪存满或只读），这次不接'); return; }
 	const w = whyNot(o);
-	if (w) { fs.unlink(F('pending.json')); if (o.version != installed()) log(sprintf('云端给的 %s 先不升级：%s', o.version, w)); return; }
+	if (w) { fs.unlink(F('pending.json')); if (o.version != curVer()) log(sprintf('云端给的 %s 先不升级：%s', o.version, w)); return; }
 	if (!writeJsonSafe(F('pending.json'), target)) { fs.unlink(F('pending.json')); uerr('step'); logErr('待装的 ' + o.version + ' 没记上（闪存满或只读），下次报到再排'); }
 }
 // 唯一的安装入口（调用方拿着锁）：有没收尾的升级先不装；重读待装、统一核对，不该装的丢掉；
@@ -1156,7 +1192,7 @@ function tryPending(now_) {
 // 记下当前版本的下载信息（回滚时按它下载旧版本）
 function keepCurrent(c) {
 	const o = signed(c);
-	if (!o || o.pkg != PKG || !pkgOf(o) || o.version != installed() || haveCurrent()) return;
+	if (!o || o.pkg != PKG || !pkgOf(o) || o.version != curVer() || haveCurrent()) return;
 	// 升级没收尾（回滚还在等旧版本安装包）时装着的是新版本：这时记它的下载信息会把回滚要用的旧版本信息盖掉
 	if (fs.stat(F('state.json'))) return;
 	saveCurInfo(c);
@@ -1243,7 +1279,7 @@ function checkin() {
 	try { rp = report(); } catch (e) { rp = {}; }
 	const su = selfResult();
 	// 业务数据（绑定、孩子网络、服务期、系统环境、绑定前诊断、每天计数、运行错误）都在主程序的数据包里
-	const r = post('checkin', { version: installed(), updater: VERSION, lastUpgrade: last && !last.sent ? { 'from': last.prev, to: last.to, result: last.result, reason: last.reason, at: last.at } : null,
+	const r = post('checkin', { version: curVer(), updater: VERSION, lastUpgrade: last && !last.sent ? { 'from': last.prev, to: last.to, result: last.result, reason: last.reason, at: last.at } : null,
 		...(su ? { lastUpgradeSelf: su } : {}), haveCurrent: haveCurrent(), ...(hb ? { hb } : {}), ...rp });
 	lastErr = r?.error ?? null;
 	if (!r?.ok && r?.error != 'LIMIT' && r?.error != 'CLOCK') uerr('ck');
@@ -1447,10 +1483,15 @@ function daemon() {
 		const t = now(), id = identity(), lt = localtime(t), sec = lt.hour * 3600 + lt.min * 60 + lt.sec;
 		const c = readJson(F('checkin.json'), null);
 		// 装完（主程序升级、回滚、升级程序换副本）有没报的结果：隔开云端 60 秒的限制主动补报一次，开发管理里马上能看到新版本，
-		// 不等第二天的每日报到。每个结果只安排一次，补报没成功就照常等下一次报到再带上
+		// 不等第二天的每日报到。已经排着更晚的报到（开机后随机错开的补报到、报到失败后的重试）就提前到这个时间：
+		// 升级时停管控会重启 DNS，那一刻的报到常失败，排的重试要几分钟以上，回滚结果不能跟着等。每个结果只安排一次，补报没成功就照常重试
 		const lu = readJson(F('last.json'), null), su = readJson(F('selfup.json'), null);
 		const un = (lu && !lu.sent ? 'm' + lu.at : '') + (su && !su.sent ? 'u' + su.at : '');
-		if (un && un != told && !catchUp && !retryAt) { told = un; catchUp = max(t, (c?.at ?? 0) + 65); }
+		if (un && un != told) {
+			told = un;
+			const at = max(t, (c?.at ?? 0) + 65);
+			if (retryAt) retryAt = min(retryAt, at); else catchUp = catchUp ? min(catchUp, at) : at;
+		}
 		const want = nowWanted(), flag = want ? nowFlag() : '';
 		const age = guard('装好时间', () => installAge(id.id ?? ''));
 		const daily = c?.day != today(t) && okDay != today(t) && sec >= slot(id.id ?? '') && sec < 6 * 3600;
@@ -1469,7 +1510,7 @@ function daemon() {
 					if (want) { writeJson(F('updnow-self.json'), { v: flag, at: t }); log('马上检查升级：先换升级程序新副本，重启后接着装主程序'); }
 					return 0;
 				}
-				if (want) { writeJson(F('updnow.json'), { v: flag, at: t }); log('马上检查升级：已报到' + (r.target || r.updater ? '，有新版本，马上装' : '，没有新版本')); }
+				if (want) { writeJson(F('updnow.json'), { v: flag, at: t }); log('马上检查升级：已报到' + (r.target || r.updater ? '，有新版本' : '，没有新版本')); }
 				// 有升级程序新副本时这次报到没装主程序（先换副本）；新副本没换成（换过、起不来）就在这里接着装
 				if (want && r.updater && fs.stat(F('pending.json')) && lock()) { guard('安装', () => tryPending(true)); if (held) unlock(); }
 			}

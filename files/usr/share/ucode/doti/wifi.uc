@@ -56,6 +56,14 @@ export function parentTargets(o, code) {
 	return filter(all, f => f.ours || isOpen(f));
 };
 
+// 有没有能建家长 WiFi 的射频：配置里的射频（带 type 的节、被热点引用的 device，没写 device 的 AP 热点也算一块）里有不是 6GHz 的（6GHz 不建热点）。
+// 一个都没有（x86 软路由不带无线、只有 6GHz）：绑定、首次设置不设家长 WiFi，照常进行（家长用电脑网线或主网络上别的 WiFi 管理）
+export function usableRadio(o) {
+	const r = {};
+	for (let k, s in o) { if (s.type != null) r[k] = true; if (s.device) r[s.device] = true; else if (s.mode == 'ap') r['@' + k] = true; }
+	return length(filter(keys(r), k => o[k]?.band != '6g')) > 0;
+};
+
 // 主网络上开着的热点都有密码
 export function parentHasPassword(o, code) {
 	return !length(filter(parentIfaces(o, code), f => f.disabled != '1' && isOpen(f)));

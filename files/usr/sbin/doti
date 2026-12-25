@@ -29,7 +29,7 @@ import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.e
 import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, newer as diagNewer, own as diagOwn, pick as diagPick, scrubLog } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.5.0';
+const VERSION = '2.5.1';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -114,9 +114,17 @@ function logTime(l) {
 }
 function errKlines() {
 	const out = sh((getenv('DOTI_LOGREAD') || 'logread') + " 2>/dev/null | grep -v ' doti' | grep -E ' kern\\.(err|crit|alert|emerg|warn)| daemon\\.(err|crit|alert|emerg)|[Oo]ut of memory|oom-kill|oom_reaper|invoked oom|Killed process|segfault' | tail -30");
-	const t = now(), ls = [];
-	for (let l in split(out ?? '', '\n')) { const at = logTime(l); if (at != null && at >= t - 1800 && at <= t + 60) push(ls, l); }
-	return ls;
+	const t = now(), ls = [], hard = [], HARD = /[Oo]ut of memory|oom-kill|oom_reaper|invoked oom|Killed process|segfault/;
+	for (let l in split(out ?? '', '\n')) { const at = logTime(l); if (at != null && at >= t - 1800 && at <= t + 60) push(match(l, HARD) ? hard : ls, l); }
+	// 内核自己的缓冲（dmesg）不会被刷屏的程序冲掉（有的路由器上别的服务每秒几行，系统日志半小时就转一圈）：
+	// 补上最近 30 分钟里段错误、内存不够、被杀的行（行首是开机秒数）
+	const up = mono();
+	for (let l in split(sh((getenv('DOTI_DMESG') || 'dmesg') + " 2>/dev/null | grep -E '[Oo]ut of memory|oom-kill|Killed process|segfault' | tail -5") ?? '', '\n')) {
+		const m = match(l, /^\[ *([0-9]+)\.[0-9]+\]/);
+		if (m && +m[1] >= up - 1800 && index(hard, l) < 0) push(hard, '内核 ' + l);
+	}
+	// 现场只留最后几行：段错误、内存不够、被杀这类放最后，不被别的告警挤掉
+	return [...ls, ...hard];
 }
 // e：接住的异常（有的话）——日志和现场再带一行调用链（函数@文件:行），计数和说明不变
 function errNote(typ, msg, pre, withK, e) {
@@ -746,6 +754,8 @@ function register(id, refresh) {
 		writeSecret(etc('identity.json'), id);
 		log('设备 ID 已被占用，换一个重新登记');
 	}
+	// 第一次就连不上只记日志：刚装好时 DNS、网络正在重启，慢的路由器常赶上，稍后重试就好；连续连不上才记运行错误
+	else if (!r && !(regRetry.fails ?? 0)) log('登记没成功：连不上云端，稍后再试');
 	else cloudErr(r, '登记没成功：' + (r?.error ? r.error + (r.msg ? '（' + r.msg + '）' : '') : '连不上云端或回包不对') + '，稍后再试');
 	return false;
 }
@@ -1145,7 +1155,7 @@ function diagStep(id) {
 		const nw = diagNewer(diagPick(sh((getenv('DOTI_LOGREAD') || 'logread') + ' 2>/dev/null')), st?.last);
 		const body = diagFit({ trig, ver: VERSION, ...(hcCache ? { hc: hcCache } : {}), sys: errSys(), ...(nw[1] ? { inc: true } : {}), lines: nw[0] });
 		const r = call(id, 'diag', body), okd = !!r?.ok;
-		if (!okd) log('运行日志没传上（' + (r?.error ?? '没连上云端') + '），' + ((diagTries[trig]?.n ?? 0) < 2 ? '10 分钟后再试' : '这次不传了'));
+		if (!okd) log('运行日志没传上（' + (r?.error ?? '没连上云端') + '），' + ((diagTries[trig]?.n ?? 0) < 2 ? ((diagTries[trig]?.n ?? 0) < 1 ? '1 分钟后再试' : '10 分钟后再试') : '这次不传了'));
 		st = diagDone(st, o, trig, okd, r, body.lines[length(body.lines) - 1]);
 		if (okd) log('运行日志已上传（' + trig + '，' + (nw[1] ? '上一份之后新增 ' : '') + length(body.lines) + ' 行）');
 	}
@@ -1430,8 +1440,14 @@ function opsNote(k, st, o, keep) {
 	if (opsDown && st != 'done') return;
 	const body = { k, st, ver: VERSION, at: now(), ...(o?.src ? { src: o.src } : {}), ...(o?.rc != null ? { rc: o.rc } : {}),
 		...(o?.bad ? { bad: o.bad } : {}), ...(o?.why ? { why: o.why } : {}), ...(o?.note ? { note: scrubLog(o.note) } : {}), ...(o?.step ? { step: o.step } : {}) };
+	// 操作刚重启过 DNS、网络（重新安装、一键修复），慢的路由器要十几秒才恢复，第一次常连不上：中间节点隔 5 秒再试一次，
+	// 「完成」是这次操作的结论，最多试 3 次；还连不上才算断网，后面的中间节点不再报
 	let r;
-	try { r = cloudPost(hmacSha256, id, 'ops', now(), body, '/tmp', 10, keep?.us); } catch (e) {}
+	for (let i = 0; i < (st == 'done' ? 3 : 2); i++) {
+		if (i) sleepS(i * 5);
+		try { r = cloudPost(hmacSha256, id, 'ops', now(), body, '/tmp', 10, keep?.us); } catch (e) { r = null; }
+		if (r?.ok || r?.error) break;   // 云端回了（收下或拒收）不再试，只有连不上才试
+	}
 	if (!r?.ok) { opsDown = true; log('维护操作上报没发出去（' + k + ' ' + st + '：' + (r?.error ?? '连不上云端') + '），这次操作后面的中间节点不再上报'); }
 }
 
