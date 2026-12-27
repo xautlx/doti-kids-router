@@ -64,6 +64,35 @@ export function usableRadio(o) {
 	return length(filter(keys(r), k => o[k]?.band != '6g')) > 0;
 };
 
+// 这些热点所在、被关掉的射频（6GHz 不建热点，不算）
+export function radiosOff(o, ifs) {
+	const out = [];
+	for (let f in ifs) {
+		const r = f.device;
+		if (r && o[r]?.disabled == '1' && o[r]?.band != '6g' && index(out, r) < 0) push(out, r);
+	}
+	return out;
+};
+
+// 打开射频（和安装时一样）：没写国家码的补 CN，5GHz 用着 36–64 信道的改 149（较老的系统误报雷达时 5GHz 起不来）；
+// 同一射频上别的没密码的热点先关掉，免得跟着发出来
+export function cmdsRadioOn(o, radios, code) {
+	const out = [];
+	for (let r in radios) {
+		push(out, 'set wireless.' + r + '.disabled=0');
+		if (!o[r]?.country) {
+			push(out, 'set wireless.' + r + '.country=CN');
+			if (o[r]?.band == '5g' && index(['36', '40', '44', '48', '52', '56', '60', '64'], o[r]?.channel ?? '') >= 0) push(out, 'set wireless.' + r + '.channel=149');
+		}
+		for (let k in sort(keys(o))) {
+			const s = o[k];
+			if (s.device == r && s.mode == 'ap' && s.ssid != adminSsid(code) && s.disabled != '1' && index(['', 'none'], s.encryption ?? '') >= 0)
+				push(out, 'set wireless.' + k + '.disabled=1');
+		}
+	}
+	return out;
+};
+
 // 主网络上开着的热点都有密码
 export function parentHasPassword(o, code) {
 	return !length(filter(parentIfaces(o, code), f => f.disabled != '1' && isOpen(f)));

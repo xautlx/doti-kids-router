@@ -10,7 +10,7 @@ import { DOH_IPS, counts as blockCounts, mainConf as blockMain, pickDir as block
 import { cleanDomain, cleanText, defaultRouterName, defaults as settingsDefaults, merge as settingsMerge, LAN_FREE_DEFAULT, ALLOW_DOH_DEFAULT, NAME_MAX, NET_KEYS } from 'doti.settings';
 import { make as opsMake } from 'doti.ops';
 import { doneOf, keyState, remember, snapshotOf, snapshotReport, urgent as remoteUrgent } from 'doti.remote';
-import { enabledOf, adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
+import { enabledOf, adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, radiosOff, cmdsRadioOn, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
 import { follow as rootFollow, init as rootInit, kind as rootKind, release as rootRelease, temp as rootTemp } from 'doti.rootpw';
 import { add as usageAdd, counts as usageCounts, countsKeep, devInfo, expired as usageExpired, onlineMin, pending as usagePending, toApi as usageApi, trendPush } from 'doti.usage';
 import { append as evAppend, step as evStep } from 'doti.events';
@@ -29,7 +29,7 @@ import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.e
 import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, newer as diagNewer, own as diagOwn, pick as diagPick, scrubLog } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.5.1';
+const VERSION = '2.6.0';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -545,8 +545,8 @@ function netStep(n, ns, x) {
 	}
 	else if (dt > 0) { busy[k] = false; busyHit[k] = busyMiss[k] = want[k] = 0; }
 	const sg = segFor(o, t, !!busy[k]);
-	// 临时开放到点后 today.json 里还留着这条安排（当天有效），状态里只报还在生效的
-	const p0 = x.c.today.plans[k], plan = p0 && (p0.action != 'open' || p0.until > t) ? p0 : null;
+	// 临时开放 / 限速到点后 today.json 里还留着这条安排（当天有效），状态里只报还在生效的（延迟限速没到点也算生效）
+	const p0 = x.c.today.plans[k], plan = p0 && (!p0.until || p0.until > t) ? p0 : null;
 	const period = off ? 'wifiOff' : o.period, wifiOn = x.has[k] ? (on ? !!on[k] : null) : null;
 	const er = evStep(evMem[k], { period, periodName: o.periodName, remainSec: o.remainSec, next: sg.next,
 		plan: p0, planOn: !!plan, inUse, wifiOn, ver: ns.ver, rules: ns, who: x.who[k], cancel: x.c.today.cancel?.[k], boot: evBoot }, t);
@@ -812,7 +812,10 @@ function bound() { return length(readJson(etc('parents.json'), null)?.parents ??
 const CLAIM_OPEN = 1800;
 function claimOpen(m) { return m < +(fs.readfile(tmp('claim-from')) ?? 0) + CLAIM_OPEN; }
 function claimLeft(m) { return max(0, +(fs.readfile(tmp('claim-from')) ?? 0) + CLAIM_OPEN - m); }
-// 没人绑定时，在 LuCI 里点「重新开放 30 分钟」：从现在起再开 30 分钟（常驻程序 10 秒内打开家长 WiFi）
+// 家长 WiFi 所在、被关掉的射频（没有家长 WiFi 时为空）
+function parentRadiosOff(o, code) { return radiosOff(o, filter(parentIfaces(o, code), f => f.ours)); }
+// 没人绑定时，在 LuCI 里点「重新开放 30 分钟」：从现在起再开 30 分钟（常驻程序 10 秒内打开家长 WiFi）。
+// 家长 WiFi 所在的射频关着时一起打开：点这个按钮就是要用家长 WiFi，射频关着它发不出来（开机、解绑后的开放不动射频，只在后台页面提示）
 function reopen() {
 	if (bound()) { print(sprintf('%J\n', { ok: false, error: 'BOUND' })); return 1; }
 	ensureDirs();
@@ -821,7 +824,10 @@ function reopen() {
 	const ro = readJson(tmp('reopen.json'), null);
 	writeJson(tmp('reopen.json'), { n: (type(ro?.n) == 'int' ? ro.n : 0) + 1, last: now() });
 	log('在路由器后台重新开放家长 WiFi 30 分钟');
-	print(sprintf('%J\n', { ok: true, left: CLAIM_OPEN })); return 0;
+	const code = readJson(etc('identity.json'), null)?.code ?? '', b = wifiBins(), o = wifiLoad(b), rs = parentRadiosOff(o, code);
+	let on = [];
+	if (length(rs) && wifiApply(b, cmdsRadioOn(o, rs, code))) { on = rs; log('家长 WiFi 所在的无线（' + join('、', rs) + '）关着，已一起打开'); }
+	print(sprintf('%J\n', { ok: true, left: CLAIM_OPEN, ...(length(on) ? { radios: on } : {}) })); return 0;
 }
 
 // root 密码按现在的状态对齐（每 10 秒看一次，断电、重启后也一样）：
@@ -870,7 +876,7 @@ function winNote(open) {
 	}
 	return ws;
 }
-function prebindNote(b, ours, open, m) {
+function prebindNote(b, o, ours, open, m) {
 	let st = null;
 	try { st = json(sh(b.ubus + ' call network.wireless status 2>/dev/null') || 'null'); } catch (e) { st = null; }
 	const secs = map(ours, f => f.sec), ifs = [];
@@ -885,7 +891,8 @@ function prebindNote(b, ours, open, m) {
 	writeJson(tmp('prebind.json'), { up: length(ifs) > 0, openMin: open && left > 0 ? int((left + 59) / 60) : 0, clients: length(keys(pbSeen)),
 		claims: type(cs?.n) == 'int' ? cs.n : 0, err: type(cs?.err) == 'string' ? cs.err : '',
 		errs: type(cs?.errs) == 'array' ? cs.errs : [], wins: map(ws, w => ({ src: w.src, at: w.at, clients: w.clients })),
-		...(type(lv) == 'object' ? { luci: lv } : {}), ...(type(ro) == 'object' ? { reopen: ro } : {}) });
+		...(type(lv) == 'object' ? { luci: lv } : {}), ...(type(ro) == 'object' ? { reopen: ro } : {}),
+		...(length(radiosOff(o, ours)) ? { radioOff: true } : {}) });
 }
 function claimStep(id) {
 	const m = mono();
@@ -894,8 +901,8 @@ function claimStep(id) {
 	const claimed = bound(), off = !!fs.stat(etc('temp-off'));
 	if (claimed && exists(tmp('prebind.json'))) fs.unlink(tmp('prebind.json'));
 	if (claimed && !off) return;
-	const b = wifiBins(), ours = filter(parentIfaces(wifiLoad(b), id.code), f => f.ours);
-	if (!claimed) { try { prebindNote(b, ours, claimOpen(m), m); } catch (e) { log('绑定前诊断没记上：' + e); } }
+	const b = wifiBins(), o = wifiLoad(b), ours = filter(parentIfaces(o, id.code), f => f.ours);
+	if (!claimed) { try { prebindNote(b, o, ours, claimOpen(m), m); } catch (e) { log('绑定前诊断没记上：' + e); } }
 	if (claimed) {
 		wifiApply(b, cmdsDisabled(ours, true));
 		fs.unlink(etc('temp-off'));
@@ -1644,7 +1651,7 @@ function info() {
 	return { version: VERSION, released: trim(fs.readfile('/usr/share/doti/released') ?? ''), updater: updaterVersion(), running: exists(tmp('running')) && !!st && now() - st.mtime < 90,
 		code: id.code ?? '', registered: !!id.registered, parents: length(readJson(etc('parents.json'), null)?.parents ?? []), kidNets: length(nets()),
 		ports: portsOf(), netNames: netNamesOf(),
-		parentWifi: adminSsid(id.code), claimLeft: bound() ? 0 : claimLeft(mono()), lastCheckin: ck?.at ?? 0, rootTemp: rootTempNote(),
+		parentWifi: adminSsid(id.code), claimLeft: bound() ? 0 : claimLeft(mono()), radioOff: !bound() && length(parentRadiosOff(wifiLoad(wifiBins()), id.code ?? '')) > 0, lastCheckin: ck?.at ?? 0, rootTemp: rootTempNote(),
 		...(up ? { lastUpgrade: { from: up.prev, to: up.to, result: up.result, reason: up.reason ?? '', at: up.at } } : {}),
 		health: readJson(tmp('health.json'), null), install: readJson(etc('install.json'), null),
 		jobs: { repair: jobOf('repair'), reinstall: jobOf('reinstall'), uninstall: jobOf('uninstall') }, reinstallLog: reinstallLog() };

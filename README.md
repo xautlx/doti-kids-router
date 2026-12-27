@@ -68,7 +68,7 @@
     </thead>
     <tbody>
       <tr><td>斐讯 K2P（MT7621）</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
-      <tr><td>斐讯 K2（MT7620，8MB 闪存）</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
+      <tr><td>斐讯 K2（MT7620，8MB 闪存）</td><td align="center">✓³</td><td align="center"></td><td align="center">✓³</td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
       <tr><td>360T7（MT7981）</td><td align="center"></td><td align="center"></td><td align="center">✓</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓¹</td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
       <tr><td>京东云 RE-SS-01（IPQ6000）</td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center">✓²</td><td align="center"></td><td align="center"></td></tr>
       <tr><td>x86_64 虚拟机</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓</td></tr>
@@ -79,6 +79,7 @@
 
   1. 360T7 用的是 ImmortalWrt 25.12 闭源驱动版。
   2. ImmortalWrt snapshot（2025-08-18），这台没有正式版固件。
+  3. 闪存只有 8MB 这类小闪存路由器（可写空间不到 3MB）：不装门铃组件 mosquitto（连同它带的库约占 160KB），改用系统自带的 nc 连门铃，远程操作照样即时送达，省下的空间留给在线升级。
 
   空着的格子是没测过（有的是这台设备不支持那个系统）。其他型号欢迎试装反馈（提 issue 时请写上型号和系统版本）。
 

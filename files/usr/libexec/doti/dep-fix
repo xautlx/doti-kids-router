@@ -1,6 +1,7 @@
 #!/bin/sh
 # 补装自检发现缺的组件（管控程序按自检结果在后台调，什么时候补、补几次由管控程序定）：
-#   mqtt  门铃组件 mosquitto-client-nossl（远程命令即时送达；装不上时有系统自带的 nc 就用主程序自带的客户端兜底，不算失败）
+#   mqtt  门铃组件 mosquitto-client-nossl（远程命令即时送达；装不上时有系统自带的 nc 就用主程序自带的客户端兜底，不算失败；
+#         闪存小的路由器有 nc 就不装，见 small_flash）
 #   web   网页服务 uhttpd（小程序和后台都靠它）：没装就装；装着就补上一点守护的两个实例、重启
 #   usign 在线升级验签组件 usign（升级程序靠它确认升级信息是官方发的）
 #   udp   电脑版微信的 UDP 通道组件：交给 socket-fix
@@ -87,6 +88,11 @@ has() {
 # 门铃组件装不上时的兜底：系统自带的 nc
 nc_has() { [ -x "$R/usr/bin/nc" ] || [ -x "$R/bin/nc" ]; }
 pkg() { case "$1" in mqtt) echo mosquitto-client-nossl ;; web) echo uhttpd ;; usign) echo usign ;; esac; }
+# 闪存小（可写区总共不到 DOTI_SMALL_FLASH_KB，默认 3MB，如 8MB 闪存的路由器）：门铃组件连同它带的库约占 160KB 闪存，
+# 有系统自带的 nc 就不装，门铃用主程序自带的客户端，空间留给在线升级。可写区大小取不到（没有 /overlay）不算小
+overlay_kb() { if [ -n "${DOTI_OVERLAY_KB:-}" ]; then echo "$DOTI_OVERLAY_KB"; else df -k /overlay 2>/dev/null | awk 'NR==2 {print $2}'; fi; }
+small_flash() { kb=$(overlay_kb); [ -n "$kb" ] && [ "$kb" -gt 0 ] 2>/dev/null && [ "$kb" -lt "${DOTI_SMALL_FLASH_KB:-3072}" ]; }
+skip_mqtt() { [ "$1" = mqtt ] && ! has mqtt && nc_has && small_flash; }
 
 # 软件源连不连得上（任意一个镜像或官方源能打开就算）
 online() {
@@ -210,7 +216,7 @@ now() { date +%s; }
 res=""; net=1; LOWMEM=0
 add() { res="$res${res:+,}\"$1\":$2"; }
 need_net=0
-for k in "$@"; do has "$k" || need_net=1; done
+for k in "$@"; do has "$k" || skip_mqtt "$k" || need_net=1; done
 [ "$need_net" = 1 ] && ! online && net=0
 [ -n "$MEMKB" ] || { if isapk; then MEMKB=16384; else MEMKB=6144; fi; }
 # 要装包时先等内存够；等不到这一轮就不装（结果记 mem，管控程序按间隔再来）
@@ -244,6 +250,11 @@ for k in "$@"; do
 	if has "$k"; then
 		[ "$k" = web ] && web_conf
 		add "$k" '{"ok":true}'
+		continue
+	fi
+	if skip_mqtt "$k"; then
+		log "闪存小（可写区 $(overlay_kb)KB）：不装门铃组件，门铃用系统自带的 nc 连"
+		add mqtt '{"ok":true,"nc":1,"small":1}'
 		continue
 	fi
 	[ $net = 1 ] || { add "$k" '{"ok":false,"er":"net"}'; continue; }

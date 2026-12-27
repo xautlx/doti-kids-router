@@ -37,7 +37,7 @@ export function step(mem, x, t) {
 	}
 	if (x.ver != null) { m.ver = x.ver; m.rules = rules; }
 	// 临时安排：新设、取消、到点结束
-	if (seq && seq != m.seq) add({ e: 's', a: pl.action, ...(pl.minutes ? { m: pl.minutes, u: pl.until } : {}), ...(pl.by ? { b: pl.by } : {}) });
+	if (seq && seq != m.seq) add({ e: 's', a: pl.action, ...(pl.minutes ? { m: pl.minutes, u: pl.until } : {}), ...(pl.delay ? { d: pl.delay } : {}), ...(pl.by ? { b: pl.by } : {}) });
 	else if (!seq && m.seq) add({ e: 'c', ...(x.cancel?.by && t - (x.cancel.at ?? 0) <= 120 ? { b: x.cancel.by } : {}) });
 	else if (seq && m.on && !x.planOn) add({ e: 'x' });
 	m.seq = seq; m.on = !!x.planOn;

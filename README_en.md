@@ -68,7 +68,7 @@ Check these two before installing:
     </thead>
     <tbody>
       <tr><td>Phicomm K2P (MT7621)</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
-      <tr><td>Phicomm K2 (MT7620, 8 MB flash)</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
+      <tr><td>Phicomm K2 (MT7620, 8 MB flash)</td><td align="center">✓³</td><td align="center"></td><td align="center">✓³</td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
       <tr><td>360T7 (MT7981)</td><td align="center"></td><td align="center"></td><td align="center">✓</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓¹</td><td align="center"></td><td align="center"></td><td align="center"></td></tr>
       <tr><td>JD Cloud RE-SS-01 (IPQ6000)</td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center"></td><td align="center">✓²</td><td align="center"></td><td align="center"></td></tr>
       <tr><td>x86_64 virtual machine</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center"></td><td align="center">✓</td><td align="center">✓</td></tr>
@@ -79,6 +79,7 @@ Check these two before installing:
 
   1. 360T7 runs the ImmortalWrt 25.12 closed-source driver build.
   2. ImmortalWrt snapshot (2025-08-18); this device has no stable release.
+  3. Small-flash routers such as 8 MB models (less than 3 MB writable space): the doorbell component mosquitto (about 160 KB with its libraries) is not installed; the doorbell connects through the system's built-in nc instead, remote actions still arrive instantly, and the space is kept for online upgrades.
 
   Empty cells are untested (some because the device does not support that system). Other models: reports welcome (please include the model and system version in the issue).
 

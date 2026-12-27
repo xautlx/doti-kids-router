@@ -1,7 +1,10 @@
 // 家长操作，局域网接口和远程命令共用
 'use strict';
 
-export const ACTIONS = ['open', 'openAll', 'limitAll', 'auto'];
+export const ACTIONS = ['open', 'limit', 'openAll', 'limitAll', 'auto'];
+export const MAX_MIN = 720, MAX_DELAY = 60;
+
+function intIn(v, lo, hi) { return type(v) == 'int' && v >= lo && v <= hi; }
 
 export function make(d) {
 	const S = d.settings, F = d.store, W = d.wifi;
@@ -10,12 +13,17 @@ export function make(d) {
 	function netKeys() { return map(readJson(etc('nets.json'), []), n => n.key); }
 	function settingsNow(code) { return readJson(etc('settings.json'), null) ?? S.defaults(netKeys(), code); }
 
-	// at：远程命令的发出时间（云端时间）。开放 N 分钟从发出时算，送晚了只给剩下的，过了就 LATE（作废）
+	// at：远程命令的发出时间（云端时间）。开放 / 限速 N 分钟从发出时算，送晚了只给剩下的，过了就 LATE（作废）
+	// delay：限速延迟几分钟开始（限速 N 分钟、今天一直限速可带），从发出时算
 	function today(b, byIdx, now, at) {
-		const act = b?.action;
+		const act = b?.action, timed = act == 'open' || act == 'limit';
 		if (index(netKeys(), b?.key) < 0 || index(ACTIONS, act) < 0) return [null, 'BAD_REQUEST'];
-		if (act == 'open' && index([15, 30, 45, 60, 90, 120, 240, 360], b.minutes) < 0) return [null, 'BAD_REQUEST'];
-		const until = act == 'open' ? (at ?? now) + b.minutes * 60 : null;
+		if (timed && !intIn(b.minutes, 1, MAX_MIN)) return [null, 'BAD_REQUEST'];
+		if (b.delay != null && ((act != 'limit' && act != 'limitAll') || !intIn(b.delay, 1, MAX_DELAY))) return [null, 'BAD_REQUEST'];
+		const start = b.delay ? (at ?? now) + b.delay * 60 : null;
+		const lt0 = localtime(now), mid = now - (lt0.hour * 3600 + lt0.min * 60 + lt0.sec) + 86400;
+		if (start != null && start >= mid) return [null, 'LATE'];   // 延迟到半夜 12 点以后：临时安排只管今天，不执行
+		const until = timed ? (start ?? at ?? now) + b.minutes * 60 : null;
 		if (until != null && until <= now) return [null, 'LATE'];
 		const lt = localtime(now), date = sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday);
 		const r = withLock(() => {
@@ -26,7 +34,7 @@ export function make(d) {
 			else {
 				t.seq++;
 				t.plans[b.key] = { seq: t.seq, date, action: act, at: at ?? now, by: byIdx,
-					...(act == 'open' ? { minutes: b.minutes, until } : {}) };
+					...(timed ? { minutes: b.minutes, until } : {}), ...(start ? { start, delay: b.delay } : {}) };
 			}
 			return writeJson(etc('today.json'), t) ? true : 'INTERNAL';   // 写不进（闪存满、只读）：不能回成功
 		}, now);

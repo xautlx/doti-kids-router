@@ -388,7 +388,11 @@ return view.extend({
 				tip('1. 苹果手机可直接使用相机扫上方二维码；安卓手机可尝试用下滑弹出的「控制中心」里的「扫一扫」'),
 				tip('2. 在手机「设置 → WLAN」里找到 ' + name + ' 热点，无需密码，点一下就能连'),
 				subHead('开放剩余时间'),
-				tip([ '还剩 ', E('b', { 'class': 'dt-orange' }, Math.ceil(left / 60) + ' 分钟'), ' 自动关闭，没绑定时只开 30 分钟' ])
+				tip([ '还剩 ', E('b', { 'class': 'dt-orange' }, Math.ceil(left / 60) + ' 分钟'), ' 自动关闭，没绑定时只开 30 分钟' ]),
+				d.radioOff ? E('div', { 'style': 'margin-top:8px' }, [
+					E('div', { 'class': 'dt-orange' }, '路由器的无线现在关着，家长 WiFi 发不出来，手机上搜不到'),
+					E('button', { 'class': 'cbi-button cbi-button-action', 'style': 'margin-top:6px', 'click': ui.createHandlerFn(this, 'reopen') }, '打开无线并重新开放 30 分钟')
+				]) : ''
 			])
 			: step(1, '手机连上家长 WiFi', [
 				E('div', { 'class': 'dt-closed' }, [
@@ -399,7 +403,8 @@ return view.extend({
 			], [
 				tipHead(),
 				tip('· 没绑定时家长 WiFi 只开 30 分钟，免得被别人连上'),
-				tip('· 点上方按钮再开 30 分钟；断电重开路由器也一样')
+				tip('· 点上方按钮再开 30 分钟；断电重开路由器也一样'),
+				d.radioOff ? tip('· 路由器的无线现在关着：点上方按钮会把无线一起打开') : ''
 			]);
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, '还差一步：绑定到微信小程序'),

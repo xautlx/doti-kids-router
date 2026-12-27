@@ -53,13 +53,18 @@ export function step(n, st, plan, ctx) {
 
 	const tomorrow = midnightOf(ctx.lt, ctx.now) + 86400;
 	const out = { key: n.key, period: '', periodName: '', limited: false, remainSec: 0, until: 0, usedSec: int(st.used) };
+	// 延迟限速还没到点：照常走自动规则，记下几点开始（算下次切换时刻用）
+	const pending = plan && plan.date == ctx.today && plan.start && ctx.now < plan.start;
+	if (pending) out.pendAt = plan.start;
 	function set(period, limited, until, name) {
 		out.period = period; out.limited = limited; out.until = until; out.periodName = name || '';
 		return [st, out];
 	}
 
-	if (plan && plan.date == ctx.today) {
+	// 临时安排期间不动智能时段的进度：结束后接着原来的
+	if (plan && plan.date == ctx.today && !pending) {
 		if (plan.action == 'open' && ctx.now < plan.until) return set('tempOpen', false, plan.until);
+		if (plan.action == 'limit' && ctx.now < plan.until) return set('tempLimit', true, plan.until);
 		if (plan.action == 'openAll') return set('allOpen', false, tomorrow);
 		if (plan.action == 'limitAll') return set('allLimit', true, tomorrow);
 	}
@@ -91,13 +96,18 @@ export function step(n, st, plan, ctx) {
 };
 
 // 下次预计切换时刻
-export function nextOf(out, now, inUse) {
+function nextBase(out, now, inUse) {
 	const p = out.period;
-	if (p == 'tempOpen' || p == 'fixedOpen' || p == 'fixedLimit' || p == 'allOpen' || p == 'allLimit' || p == 'quotaDone')
+	if (p == 'tempOpen' || p == 'tempLimit' || p == 'fixedOpen' || p == 'fixedLimit' || p == 'allOpen' || p == 'allLimit' || p == 'quotaDone')
 		return out.until || null;
 	if (p == 'smartLimit') return out.remainSec > 0 ? now + out.remainSec : null;
 	if (p == 'smartOpen') return inUse ? now + out.remainSec : null;
 	return null;
+}
+// 下次预计切换时刻；有还没到点的延迟限速时取两者早的
+export function nextOf(out, now, inUse) {
+	const n = nextBase(out, now, inUse);
+	return out.pendAt && (n == null || out.pendAt < n) ? out.pendAt : n;
 };
 
 // 同一段
