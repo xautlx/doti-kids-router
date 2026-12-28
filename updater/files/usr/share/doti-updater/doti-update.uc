@@ -3,7 +3,7 @@
 'use strict';
 import * as fs from 'fs';
 
-const VERSION = '2.3.1';
+const VERSION = '2.3.2';
 const PKG = 'doti-kids-router', UPKG = 'doti-kids-router-updater';
 const cfg = {
 	dir: getenv('DOTI_UPD_DIR') || '/etc/doti-updater',
@@ -1161,7 +1161,9 @@ function finishPending() {
 	dropOldPkgs();
 }
 
-function inWindow() { const lt = localtime(now()); return lt.hour >= 2 && lt.hour < 6; }
+function inWindow(t) { const lt = localtime(t ?? now()); return lt.hour >= 2 && lt.hour < 6; }
+// 开机补装标记（内存里，重启路由器就没了）：开机前错过了凌晨窗口，这次开机领到的新版本不等凌晨、马上装；装过或没有待装的就清掉
+const lateF = () => cfg.run + '/upd.late';
 // 处理云端给的目标版本：只记成待装（和最低版本），装不装由 tryPending 决定
 function plan(target) {
 	const o = signed(target);
@@ -1175,10 +1177,11 @@ function plan(target) {
 	if (!writeJsonSafe(F('pending.json'), target)) { fs.unlink(F('pending.json')); uerr('step'); logErr('待装的 ' + o.version + ' 没记上（闪存满或只读），下次报到再排'); }
 }
 // 唯一的安装入口（调用方拿着锁）：有没收尾的升级先不装；重读待装、统一核对，不该装的丢掉；
-// 下载失败后的等待所有入口共用；now = 马上检查升级 / 命令行装：可以不等凌晨窗口，但不跳过下载失败的等待
+// 下载失败后的等待所有入口共用；now = 马上检查升级 / 命令行装：可以不等凌晨窗口，但不跳过下载失败的等待；
+// 有开机补装标记时也不等凌晨窗口
 function tryPending(now_) {
 	const p = readKey(F('pending.json'));
-	if (!p) return;
+	if (!p) { fs.unlink(lateF()); return; }
 	if (fs.stat(F('state.json'))) return log('上次升级尚未收尾，先不开始新的升级');
 	const o = signed(p);
 	const w = whyNot(o);
@@ -1186,8 +1189,8 @@ function tryPending(now_) {
 	const d = readJson(F('dlfail.json'), null);
 	// 等的时间超过最长的退避（时间往回调过）：不再等
 	if (type(d) == 'object' && d.ver == o.version && now() < (d.next ?? 0) && d.next - now() <= DL_RETRY[length(DL_RETRY) - 1] * 1.3) return logDebug(sprintf('待装 %s：下载失败后等到 %d 再试', o.version, d.next));
-	if (!now_ && o.urgent !== true && !inWindow()) return;
-	if (install(o) != 'retry') fs.unlink(F('pending.json'));
+	if (!now_ && o.urgent !== true && !inWindow() && !fs.stat(lateF())) return;
+	if (install(o) != 'retry') { fs.unlink(F('pending.json')); fs.unlink(lateF()); }
 }
 // 记下当前版本的下载信息（回滚时按它下载旧版本）
 function keepCurrent(c) {
@@ -1360,6 +1363,13 @@ const nowWanted = () => { const v = nowFlag(); return v != '' && v != nowSeen();
 // 第一次记时用设备身份文件的时间（主程序登记成功时写的；老设备升级上来不会从头加报）。
 // 时钟没对过（早于 2024 年）时：新装的按开机时长算，以前记过的这段时间不加报（只靠每天那次和开机补报）
 const RAMP_FIRST = [300, 900, 1800], CLOCK_MIN = 1704067200;
+// 开机前错过了最近一次凌晨窗口：上次报到成功早于最近一个已经开始的凌晨 2 点。现在在窗口里不算（照常每日报到、照常装）；
+// 时钟没对过、没报到过的不判断
+function missedWindow(prev, t) {
+	if (!prev || t < CLOCK_MIN || inWindow(t)) return false;
+	const lt = localtime(t), sec = lt.hour * 3600 + lt.min * 60 + lt.sec;
+	return prev < t - sec + 7200 - (sec < 7200 ? 86400 : 0);
+}
 function rampGap(a) { return a < 86400 ? 3600 : a < 7 * 86400 ? 7200 : a < 14 * 86400 ? 21600 : 0; }
 let ramp = { id: null, up0: null, last: null, jit: 1 };
 // 装好多久（秒）；算不出来回 null
@@ -1478,6 +1488,10 @@ function daemon() {
 	const svc = readJson(cfg.etc + '/remote.json', null)?.on === true && (readJson(cfg.etc + '/member.json', null)?.x ?? 0) > now();
 	let catchUp = !ck?.at || now() - ck.at > 86400 || (boot && !svc) ? now() + 300 + int(rnd() * 1500) : 0;
 	if (getenv('DOTI_UPD_ONCE')) catchUp = catchUp ? now() : 0;
+	// 开机补装：路由器晚上关机，凌晨 2–6 点一直不在线，就永远等不到安装时间。刚开机的，开机 5–30 分钟后（按开机时长算，
+	// 那时时钟多半已对过）看开机前有没有错过最近一次凌晨窗口：错过了就记开机补装标记，今天还没报到的马上报到，有新版本就装
+	const up0 = boot ? +split(up, ' ')[0] : 0, bootPrev = ck?.at ?? 0;
+	let bootAt = boot ? up0 + (getenv('DOTI_UPD_ONCE') ? 0 : 300 + int(rnd() * 1500)) : 0;
 	let told = '';   // 已经安排过补报的升级结果
 	while (true) {
 		const t = now(), id = identity(), lt = localtime(t), sec = lt.hour * 3600 + lt.min * 60 + lt.sec;
@@ -1491,6 +1505,16 @@ function daemon() {
 			told = un;
 			const at = max(t, (c?.at ?? 0) + 65);
 			if (retryAt) retryAt = min(retryAt, at); else catchUp = catchUp ? min(catchUp, at) : at;
+		}
+		if (bootAt && uptime() >= bootAt) {
+			bootAt = 0;
+			if (missedWindow(bootPrev, t)) {
+				fs.mkdir(cfg.run, 0700);
+				if (writeSafe(lateF(), '' + t)) {
+					log('开机前错过了凌晨的升级时间：有新版本就马上装');
+					if (c?.day != today(t) && !retryAt) catchUp = catchUp ? min(catchUp, t) : t;
+				}
+			}
 		}
 		const want = nowWanted(), flag = want ? nowFlag() : '';
 		const age = guard('装好时间', () => installAge(id.id ?? ''));

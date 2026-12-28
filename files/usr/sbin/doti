@@ -29,7 +29,7 @@ import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.e
 import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, newer as diagNewer, own as diagOwn, pick as diagPick, scrubLog } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.6.0';
+const VERSION = '2.6.1';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -1709,7 +1709,11 @@ function run() {
 				writeJson(tmp('wd-seen.json'), { day: wd.day, o: wd.o });
 			}
 		} catch (e) { stall = false; }
-		if (stall) errNote('stall', '管控程序卡住了 10 分钟以上，看门狗放开网络并重启了它', pre && length(pre) ? pre : null, true);
+		// 升级程序正在装包（有它的 state.json，或暂停管控的原因是 upgrade）：上一个进程是装包时被结束的，不算崩溃。
+		// 新版本真的起不来由升级程序体检发现、回滚，另有记录
+		const upgrading = exists(cfg.updDir + '/state.json') || holdRead()?.why == 'upgrade';
+		if (upgrading) log('升级程序正在装包：上一个管控进程是装包时结束的，不算崩溃');
+		else if (stall) errNote('stall', '管控程序卡住了 10 分钟以上，看门狗放开网络并重启了它', pre && length(pre) ? pre : null, true);
 		else errNote('crash', lastExit ? '上次管控程序异常退出（' + (lastExit.err ?? '?') + '），已重新启动' : '上次管控程序没有正常退出（崩溃或被杀），已重新启动', pre && length(pre) ? pre : null, true);
 	}
 	// 每一步出错都只记下、不让整个程序退出（原来出异常就整个退出，靠 procd 拉起，一小时内超过 5 次就不再拉）；
