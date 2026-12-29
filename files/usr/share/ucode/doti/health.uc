@@ -62,7 +62,7 @@ export const FIX = {
 	mqtt: { need: 1, max: 20, name: '门铃组件' },
 	web: { need: 2, max: 20, name: '网页服务' },
 	usign: { need: 1, max: 20, name: '在线升级验签组件' },
-	udp: { need: 1, max: 20, name: '电脑版微信通道组件' },
+	udp: { need: 1, max: 20, name: '电脑版微信通道组件', opt: true },
 };
 export const GAPS = [ 600, 1800, 3600, 7200, 14400, 21600 ];
 
@@ -112,10 +112,12 @@ export function fixMark(st, ver, run, t) {
 	return st;
 };
 
-// 补装脚本的结果 r = { at, net: 0/1, r: { 名字: { ok, er } } } → { st, notes: [{ err 真假, msg }] }。
-// 网络不通（国内镜像、官方源都连不上）没真装：这次不算次数，过 10 分钟再试；装不上记运行错误（随报到上云）；
+// 补装脚本的结果 r = { at, net: 0/1, r: { 名字: { ok, er } } } → { st, notes: [{ err 真假, msg }] }。opt：这一轮自检的可选项
+// （h.opt；电脑版微信通道组件总是可选）。
+// 网络不通（国内镜像、官方源都连不上）没真装：这次不算次数，过 10 分钟再试；装不上记运行错误（随报到上云），
+// 可选组件装不上只记日志（缺了也只是那一样用不了，自检照样列在可选里，不算出错）；
 // 内存不够（mem，可用内存 KB）没装：算一次、按间隔往后推，不算错误（小内存机器上常态，靠门铃 nc 兜底等照常用）
-export function fixDone(st, ver, r) {
+export function fixDone(st, ver, r, opt) {
 	st = fixState(st, ver);
 	const notes = [];
 	if (type(r?.r) != 'object') return { st, notes };
@@ -137,7 +139,7 @@ export function fixDone(st, ver, r) {
 			push(notes, { err: false, msg: '补装' + f.name + '：连不上软件源，过一会儿再试' });
 		} else {
 			const n = e?.n ?? 1;
-			push(notes, { err: true, msg: sprintf('补装%s没成功（%d/%d）%s：%s', f.name, n, f.max, n >= f.max ? '，不再自动补' : '', x?.er || '原因不明') });
+			push(notes, { err: !(f.opt || index(opt ?? [], k) >= 0), msg: sprintf('补装%s没成功（%d/%d）%s：%s', f.name, n, f.max, n >= f.max ? '，不再自动补' : '', x?.er || '原因不明') });
 		}
 	}
 	return { st, notes };

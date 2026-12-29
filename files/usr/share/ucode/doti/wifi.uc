@@ -2,16 +2,21 @@
 'use strict';
 import * as fs from 'fs';
 
-export function bins() {
-	return { uci: getenv('DOTI_UCI') || 'uci', ubus: getenv('DOTI_UBUS') || 'ubus', wifi: getenv('DOTI_WIFI') || 'wifi' };
-};
+// 跑命令：调用方可以换成带钩子的版本（管控主进程传 doti.sys 的 shRaw，记「在做哪一步」和错误输出），没换就直接跑
+let runner = null;
+export function useSh(f) { runner = f; };
 function sh(cmd) {
+	if (runner) return runner(cmd);
 	const p = fs.popen(cmd, 'r');
 	if (!p) return '';
 	const s = p.read('all');
 	p.close();
 	return s ?? '';
 }
+
+export function bins() {
+	return { uci: getenv('DOTI_UCI') || 'uci', ubus: getenv('DOTI_UBUS') || 'ubus', wifi: getenv('DOTI_WIFI') || 'wifi' };
+};
 // 没认领时家长 WiFi 用固定临时名，第一次设密码时改成带编号的名字
 export function adminSsid(code) { return 'DOTI-' + code + '-ADMIN'; };
 // 孩子 WiFi 名：DOTI-<编号>-0<N>（k1 → 01）

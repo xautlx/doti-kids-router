@@ -3,14 +3,30 @@
 'use strict';
 import * as fs from 'fs';
 
-// 跑一条 shell 命令，取输出（去掉首尾空白）；起不来回空串
-export function sh(cmd) {
-	const p = fs.popen(cmd, 'r');
-	if (!p) return '';
+// 跑命令的钩子（只有管控主进程设）：before(cmd) 跑之前（记「现在在做哪一步」，返回值原样交给 after）、after(x) 跑完、
+// err(cmd, 错误输出) 命令往标准错误写了东西；errFile 收标准错误的文件（内存盘）。没设钩子照旧，标准错误交给 procd
+let hooks = null;
+export function shHooks(h) { hooks = h; };
+
+// 跑一条 shell 命令，取原样输出；起不来回空串
+export function shRaw(cmd) {
+	const h = hooks;
+	const x = h?.before ? h.before(cmd) : null;
+	// 设了钩子：整条命令的标准错误收进文件，看得出是哪条命令报的错（命令自己的 2>/dev/null 照样先生效）
+	const p = fs.popen(h ? '{ ' + cmd + '\n} 2>' + h.errFile : cmd, 'r');
+	if (!p) { if (h?.after) h.after(x); return ''; }
 	const s = p.read('all');
 	p.close();
-	return trim(s ?? '');
+	if (h) {
+		const e = trim(fs.readfile(h.errFile) ?? '');
+		if (e != '' && h.err) h.err(cmd, e);
+		if (h.after) h.after(x);
+	}
+	return s ?? '';
 };
+
+// 跑一条 shell 命令，取输出（去掉首尾空白）
+export function sh(cmd) { return trim(shRaw(cmd)); };
 
 // 日志：logger(标签) → 写日志的函数。设了 DOTI_LOGFILE（测试）就写文件，否则交给系统日志
 // pri：系统日志优先级（debug / notice / warning / err），不给是 notice

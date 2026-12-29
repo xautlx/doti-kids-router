@@ -118,11 +118,17 @@ flt() {
 }
 isapk() { command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; }
 conf() { if isapk; then cat "$APK_REPOS"/*.list; else cat "$OPKG_ETC"/*.conf; fi 2>/dev/null; }
+# 系统的软件源本身是某个镜像（地址里有 /openwrt/releases/、/openwrt/snapshots/）：先换算成官方地址再换镜像，
+# 不然换不了、只会一直用那个镜像（有的镜像会下架旧版本，整个源 404）；镜像、系统源都装不上时再试一次官方源
+canon() { sed -e 's#https*://[^/ ]*/openwrt/releases/#https://downloads.openwrt.org/releases/#g' -e 's#https*://[^/ ]*/openwrt/snapshots/#https://downloads.openwrt.org/snapshots/#g'; }
+sysmirror() { conf | grep -Eq 'https?://[^/ ]+/openwrt/(releases|snapshots)/'; }
+# 读进来的源按 $1 换：sys = 照原样；official = 只换算回官方地址；镜像地址 = 换成这个镜像
+via() { case "$1" in sys) cat ;; official) canon ;; *) canon | sed "s#https*://downloads.openwrt.org#$1#" ;; esac; }
 # 测速：几个国内镜像同时读官方源 base 索引的头一个字节，最多等 4 秒；ORDER = 按先后回来的镜像；一个都没回来就照原来的顺序
 pick() {
 	ORDER=""
-	if isapk; then b=$(conf | flt base | sed -n 's#^https*://downloads.openwrt.org\(.*\)#\1#p' | head -1)
-	else b=$(conf | flt base | sed -n 's#^[[:space:]]*src[^ ]* [^ ]* https*://downloads.openwrt.org\([^ ]*\).*#\1/Packages.gz#p' | head -1); fi
+	if isapk; then b=$(conf | canon | flt base | sed -n 's#^https*://downloads.openwrt.org\(.*\)#\1#p' | head -1)
+	else b=$(conf | canon | flt base | sed -n 's#^[[:space:]]*src[^ ]* [^ ]* https*://downloads.openwrt.org\([^ ]*\).*#\1/Packages.gz#p' | head -1); fi
 	[ -n "$b" ] || { ORDER=$MIRRORS; return; }
 	# 变量名别和下面主循环的 k 撞（sh 的变量都是全局的）
 	mkdir -p "$W"; : > "$W/pick"; : > "$W/pickd"; pk=0
@@ -136,17 +142,21 @@ pick() {
 	ORDER=$(tr '\n' ' ' < "$W/pick")
 	[ -n "$ORDER" ] || ORDER=$MIRRORS
 }
-# 这一轮要试的源：官方源是系统的源时先镜像（测速排好）、再系统的源；系统的源是别的（ImmortalWrt 等）只用它
+# 这一轮要试的源：系统的源是官方源（或官方源的镜像）时先镜像（测速排好）、再系统的源，系统的源是镜像的最后再试官方源；
+# 系统的源是别的（ImmortalWrt 等）只用它
 SRCS=""
-srcs() { [ -n "$SRCS" ] && return; if conf | grep -q 'downloads.openwrt.org'; then pick; SRCS="$ORDER sys"; else SRCS=sys; fi; }
+srcs() {
+	[ -n "$SRCS" ] && return
+	if conf | canon | grep -q 'downloads.openwrt.org'; then pick; SRCS="$ORDER sys"; sysmirror && SRCS="$SRCS official"; else SRCS=sys; fi
+}
 # 准备一个源（prep 目录名 源 要的源）：临时配置、取索引，一轮只取一次。个别源（如 telephony）镜像上没有时 update 报错，
 # 其余索引照样能用：不看 update 的结果
 prep() {
 	d="$W/$1"; [ -d "$d" ] && return 0
-	mkdir -p "$d/lists"; m=$2; [ "$m" = sys ] && m=""
+	mkdir -p "$d/lists"
 	if isapk; then
-		conf | { if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#"; else cat; fi; } | flt "$3" > "$d/repos"
-		[ "$3" != all ] && ! grep -q '://' "$d/repos" && conf | { if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#"; else cat; fi; } > "$d/repos"
+		conf | via "$2" | flt "$3" > "$d/repos"
+		[ "$3" != all ] && ! grep -q '://' "$d/repos" && conf | via "$2" > "$d/repos"
 		[ -s "$d/repos" ] || return 1
 		[ "$(wc -l < "$d/repos")" -lt "$(conf | wc -l)" ] || touch "$d/full"
 		lim 300 "$APK" update --repositories-file "$d/repos" >/dev/null 2>&1
@@ -154,10 +164,10 @@ prep() {
 		mkdir -p "$d/feeds"
 		for f in "$OPKG_ETC"/*.conf; do
 			[ -f "$f" ] || continue
-			if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#" "$f"; else cat "$f"; fi | flt "$3" > "$d/feeds/${f##*/}"
+			via "$2" < "$f" | flt "$3" > "$d/feeds/${f##*/}"
 		done
 		if [ "$3" != all ] && ! cat "$d/feeds"/*.conf 2>/dev/null | grep -q '^[[:space:]]*src'; then
-			for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && { if [ -n "$m" ]; then sed "s#https*://downloads.openwrt.org#$m#" "$f"; else cat "$f"; fi > "$d/feeds/${f##*/}"; }; done
+			for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && via "$2" < "$f" > "$d/feeds/${f##*/}"; done
 		fi
 		[ "$(cat "$d/feeds"/*.conf 2>/dev/null | wc -l)" -lt "$(conf | wc -l)" ] || touch "$d/full"
 		sed "s#^lists_dir .*#lists_dir ext $d/lists#" "$OPKG_CONF" > "$d/opkg.conf" 2>/dev/null

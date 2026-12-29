@@ -16,6 +16,12 @@ DIAG=${DOTI_SOCKET_DIAG:-/tmp/doti/socket-fix.log}
 OPKG_ETC=${DOTI_OPKG_ETC:-/etc/opkg}; OPKG_CONF=${DOTI_OPKG_CONF:-/etc/opkg.conf}; APK_REPOS=${DOTI_APK_REPOS:-/etc/apk/repositories.d}
 # 国内镜像（和一键安装脚本一样，先试；国内连官方源经常不通）：只用临时配置，不改系统的软件源
 MIRRORS=${DOTI_MIRRORS_CN:-https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.aliyun.com/openwrt}
+# 系统的软件源本身是某个镜像（地址里有 /openwrt/releases/、/openwrt/snapshots/）：先换算成官方地址再换镜像，
+# 不然换不了、只会一直用那个镜像（有的镜像会下架旧版本，整个源 404）；系统源也装不上时再试一次官方源
+canon() { sed -e 's#https*://[^/ ]*/openwrt/releases/#https://downloads.openwrt.org/releases/#g' -e 's#https*://[^/ ]*/openwrt/snapshots/#https://downloads.openwrt.org/snapshots/#g'; }
+sysmirror() { cat "$OPKG_ETC"/*.conf "$APK_REPOS"/*.list 2>/dev/null | grep -Eq 'https?://[^/ ]+/openwrt/(releases|snapshots)/'; }
+# 读进来的源按 $1 换：镜像地址 = 换成这个镜像；official = 只换算回官方地址
+via() { if [ "$1" = official ]; then canon; else canon | sed "s#https*://downloads.openwrt.org#$1#"; fi; }
 log() { logger -t doti "$*" 2>/dev/null; [ -n "${DOTI_LOGFILE:-}" ] && echo "$*" >> "$DOTI_LOGFILE"; return 0; }
 lim() { s=$1; shift; "$@" & p=$!; ( sleep "$s"; kill "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; wait "$p"; r=$?; kill "$w" 2>/dev/null; return $r; }
 # 内存：apk 装包要把整份软件源索引读进内存（25.x 的 packages 索引要近 10MB），64MB 内存的路由器上会被内核杀掉、整机卡住。
@@ -87,7 +93,7 @@ opkg_try() { pm "$@" install ucode-mod-socket || { [ -f "$SO" ] || pm "$@" insta
 if command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; then
 	for m in $MIRRORS; do
 		rm -rf "$W"; mkdir -p "$W"
-		cat "$APK_REPOS"/*.list 2>/dev/null | sed "s#https*://downloads.openwrt.org#$m#" > "$W/repos"
+		cat "$APK_REPOS"/*.list 2>/dev/null | via "$m" > "$W/repos"
 		[ -s "$W/repos" ] || { echo "[镜像 ${m#*://}] 系统没有软件源列表（$APK_REPOS/*.list），跳过" >> "$W.trail"; continue; }
 		h=${m#*://}; step="镜像 ${h%%/*}"
 		lim 300 "$APK" update --repositories-file "$W/repos" >/dev/null 2>&1 || echo "[$step] 更新索引没成功" >> "$W.trail"
@@ -96,19 +102,29 @@ if command -v "$APK" >/dev/null 2>&1 && ! command -v "$OPKG" >/dev/null 2>&1; th
 		{ [ "${rc:-0}" = 137 ] || ! memok; } && { step="${step}（内存不够，停下）"; killed=1; break; }
 	done
 	[ -n "${killed:-}" ] || have || { step="系统源"; lim 300 "$APK" update >/dev/null 2>&1 || echo "[$step] 更新索引没成功" >> "$W.trail"; pm "$APK" add ucode-mod-socket; }
+	if [ -z "${killed:-}" ] && ! have && [ "${rc:-0}" != 137 ] && sysmirror; then
+		rm -rf "$W"; mkdir -p "$W"; cat "$APK_REPOS"/*.list 2>/dev/null | via official > "$W/repos"; step="官方源"
+		lim 300 "$APK" update --repositories-file "$W/repos" >/dev/null 2>&1 || echo "[$step] 更新索引没成功" >> "$W.trail"
+		pm "$APK" add --repositories-file "$W/repos" ucode-mod-socket
+	fi
 else
-	for m in $MIRRORS; do
+	# 用临时配置试一个源（$1：镜像地址或 official）
+	opkg_via() {
 		rm -rf "$W"; mkdir -p "$W/feeds" "$W/lists"
-		for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && sed "s#https*://downloads.openwrt.org#$m#" "$f" > "$W/feeds/${f##*/}"; done
-		h=${m#*://}; step="镜像 ${h%%/*}"
+		for f in "$OPKG_ETC"/*.conf; do [ -f "$f" ] && via "$1" < "$f" > "$W/feeds/${f##*/}"; done
 		sed "s#^lists_dir .*#lists_dir ext $W/lists#" "$OPKG_CONF" > "$W/opkg.conf" 2>/dev/null
 		grep -q '^lists_dir' "$W/opkg.conf" || echo "lists_dir ext $W/lists" >> "$W/opkg.conf"
 		# 个别源（如 telephony）镜像上没有时 update 报错，其余索引照样能用：不看 update 的结果，直接装
 		pm lim 180 env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf" update
 		opkg_try env OPKG_CONF_DIR="$W/feeds" "$OPKG" -f "$W/opkg.conf"
+	}
+	for m in $MIRRORS; do
+		h=${m#*://}; step="镜像 ${h%%/*}"
+		opkg_via "$m"
 		have && break
 	done
 	have || { step="系统源"; pm lim 180 "$OPKG" update; opkg_try "$OPKG"; }
+	have || ! sysmirror || { step="官方源"; opkg_via official; }
 fi
 rm -rf "$W"
 if have; then

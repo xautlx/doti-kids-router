@@ -10,7 +10,7 @@ import { DOH_IPS, counts as blockCounts, mainConf as blockMain, pickDir as block
 import { cleanDomain, cleanText, defaultRouterName, defaults as settingsDefaults, merge as settingsMerge, LAN_FREE_DEFAULT, ALLOW_DOH_DEFAULT, NAME_MAX, NET_KEYS } from 'doti.settings';
 import { make as opsMake } from 'doti.ops';
 import { doneOf, keyState, remember, snapshotOf, snapshotReport, urgent as remoteUrgent } from 'doti.remote';
-import { enabledOf, adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, radiosOff, cmdsRadioOn, randDigits, shq, state as wifiState, validPassword } from 'doti.wifi';
+import { enabledOf, adminSsid, kidSsid, apply as wifiApply, bins as wifiBins, cmdsDisabled, cmdsKey, cmdsParent, ifacesOf, kidNet, load as wifiLoad, parentHasPassword, parentIfaces, parentTargets, radiosOff, cmdsRadioOn, randDigits, shq, state as wifiState, validPassword, useSh as wifiUseSh } from 'doti.wifi';
 import { follow as rootFollow, init as rootInit, kind as rootKind, release as rootRelease, temp as rootTemp } from 'doti.rootpw';
 import { add as usageAdd, counts as usageCounts, countsKeep, devInfo, expired as usageExpired, onlineMin, pending as usagePending, toApi as usageApi, trendPush } from 'doti.usage';
 import { append as evAppend, step as evStep } from 'doti.events';
@@ -18,7 +18,7 @@ import { bumpGen, ensureDirs, etc, gen, readJson, setApplied, takeMark, tmp, wit
 import { hmacSha256, sha256 } from 'doti.hmac';
 import { cleanAvatar, emptyList, toPublic, indexOf as listIndex, isParent, join as listJoin, remove as listRemove, setProfile, sign, verify } from 'doti.auth';
 import { backoff, post as cloudPost, url as cloudUrl, urls as cloudUrls } from 'doti.cloud';
-import { hexRand, lanAddr, logger, sh } from 'doti.sys';
+import { hexRand, lanAddr, logger, sh, shHooks, shRaw } from 'doti.sys';
 import { make as accountMake } from 'doti.account';
 import { collect as envCollect } from 'doti.env';
 import { check as hcCheck, fixDone, fixing, fixMark, fixPlan } from 'doti.health';
@@ -29,7 +29,7 @@ import { cut as errCut, forReport as errsReport, note as errsNote } from 'doti.e
 import { chain as errChain, done as diagDone, due as diagDue, fit as diagFit, newer as diagNewer, own as diagOwn, pick as diagPick, scrubLog } from 'doti.diag';
 import { CONNACK, PUBLISH, connect as mqttConnect, connRc, read as mqttRead, subFailed, subscribe as mqttSubscribe, esc as mqttEsc } from 'doti.mqtt';
 
-const VERSION = '2.6.1';
+const VERSION = '2.6.2';
 const CLOCK_FIX = 120;
 const TREND_N = 60, TICK = 10, DT_MAX = 120, REAPPLY = 600, BASE_SAVE = 3600, WANT_ON = 3, WANT_OFF = 6, SEG_JITTER = 90, CONFIRM_TICKS = 3, LIMIT_KBPS = 100;   // LIMIT_KBPS：设置里没带限速时网速时的默认
 const cfg = {
@@ -89,6 +89,17 @@ function logDebug(msg) { if (debugOn()) log('[调试] ' + msg, 'debug'); }
 function exists(f) { return fs.stat(f) != null; }
 let vclock = getenv('DOTI_LOOPS') ? +(getenv('DOTI_VSTART') ?? 1000) : null, loops = +(getenv('DOTI_LOOPS') ?? 0);
 function mono() { if (vclock != null) return vclock; const u = fs.readfile('/proc/uptime'); return u ? +split(u, ' ')[0] : time(); }
+// 「现在在做哪一步」：写内存盘 /tmp/doti/step（步骤名 \t 开始时的开机秒数）。进程被信号结束（段错误、被杀）时没有异常和调用链，
+// 下次启动读它写进崩溃现场；步骤名在代码里唯一，搜得到位置。同一步不重复写
+let curStep = '';
+function stepMark(name) {
+	name = '' + (name ?? '');
+	if (name == curStep) return;
+	curStep = name;
+	writeText(tmp('step'), name + '\t' + mono());
+}
+// 命令的开头一段（记步骤、记错误用）：压掉多余空白，最多 80 个字符
+function shHead(cmd) { const s = replace(trim('' + cmd), /[ \t\n]+/g, ' '); return length(s) > 80 ? substr(s, 0, 80) + '…' : s; }
 const runStart = mono();   // 程序启动时刻（开机时长）：启动后一段时间内的「还没起来」不算错
 function now() { return getenv('DOTI_NOW') ? +getenv('DOTI_NOW') + (vclock != null ? vclock - 1000 : 0) : time(); }
 // 运行错误：出错的地方调它——照样写日志，再按类型计数（同一说明 60 秒内只算一次、一天最多 10 种），
@@ -1074,7 +1085,7 @@ function hcSafe(id, c) {
 }
 // 补装：自检发现缺的组件（门铃组件、网页服务、电脑版微信通道组件）在后台自动补装（dep-fix）。
 // 什么时候补、最多补几次见 doti.health 的 fixPlan：换版本后的第一次自检就补，头一天密集、之后每 6 小时，同一版本有上限。
-// 记录存 /etc/doti/depfix.json（只在真补的时候写）；补装脚本的结果写在内存盘，这里读走：装不上记运行错误，随报到上云
+// 记录存 /etc/doti/depfix.json（只在真补的时候写）；补装脚本的结果写在内存盘，这里读走：装不上记运行错误，随报到上云（可选组件只记日志）
 let depSeen = {};
 function depFixStep(h) {
 	try {
@@ -1086,7 +1097,7 @@ function depFixStep(h) {
 		if (done != null && !mine) { fs.unlink(tmp('depfix-done.json')); logWarn('补装：收到升级前（' + (done.v || st?.v || '旧版本') + '）的补装结果，不算这个版本的'); }
 		else if (done != null) {
 			fs.unlink(tmp('depfix-done.json'));
-			const d = fixDone(st, VERSION, done);
+			const d = fixDone(st, VERSION, done, h?.opt);
 			st = d.st;
 			writeJson(etc('depfix.json'), st);
 			for (let x in d.notes) x.err ? errNote('other', x.msg) : log(x.msg);
@@ -1665,10 +1676,19 @@ function run() {
 	// 上一个进程留下的：自己存的最近日志、异常退出的原因（启动阶段没接住的异常，见文件末尾 run 的入口）。读完再开始写这次的
 	const prevRing = crashed ? filter(split(fs.readfile(tmp('log-ring.txt')) ?? '', '\n'), l => l != '') : [];
 	const lastExit = crashed ? readJson(tmp('last-exit.json'), null) : null;
+	// 上一个进程最后在做哪一步（stepMark 写的「步骤名 \t 开始时的开机秒数」）：被信号结束时没有异常和调用链，靠它知道死在哪
+	const lastStep = crashed ? split(trim(fs.readfile(tmp('step')) ?? ''), '\t') : [];
 	fs.unlink(tmp('last-exit.json'));
 	ringFile = tmp('log-ring.txt'); ringT = [];
 	fs.unlink(tmp('off'));
 	writeText(tmp('running'), '1');
+	stepMark('start');
+	// 跑命令时也记「在跑哪条命令」，命令往标准错误写了东西就连命令一起记一行（以前只在 procd 日志里留一句，看不出是谁报的）
+	shHooks({ errFile: tmp('sh.err'),
+		before: cmd => { const o = curStep; stepMark('sh: ' + shHead(cmd)); return o; },
+		after: o => stepMark(o),
+		err: (cmd, e) => log('命令有错误输出：' + shHead(cmd) + ' → ' + substr(split(e, '\n')[0], 0, 120), 'warning') });
+	wifiUseSh(shRaw);   // 无线模块的命令也走同一套钩子
 	if (getenv('DOTI_FAIL_START')) die('DOTI_FAIL_START');   // 测试开关：启动阶段出异常
 	let id = identity();
 	let c = loadConf(id);
@@ -1698,6 +1718,9 @@ function run() {
 			for (let i = length(ls) > 13 ? length(ls) - 13 : 0; i < length(ls) - 1; i++) push(pre, ls[i]);   // 最后一行是这次的「启动」
 		} catch (e) { pre = null; }
 		if (!length(pre ?? [])) { pre = []; for (let l in prevRing) push(pre, '（自存）' + l); }
+		// 倒数第二行：崩溃前在做哪一步（多久前开始）；最后一行照旧是退出原因
+		const at0 = +(lastStep[1] ?? ''), was = (lastStep[0] ?? '') != '' ? lastStep[0] + (at0 > 0 && mono() >= at0 ? '（' + int(mono() - at0) + ' 秒前开始）' : '') : '';
+		if (was != '') push(pre, '崩溃前在做：' + was);
 		push(pre, lastExit ? '上次退出：' + (lastExit.err ?? '?') + (lastExit.chain ? '；调用链：' + lastExit.chain : '')
 			: '上次退出：没留下异常记录，多半是被信号结束（段错误、内存不够、被别的程序杀掉）');
 		// 升级程序看门狗重启的（卡住了）和自己崩溃的分开记：看门狗今天放开网络的次数比上次见到的多了，就是卡住
@@ -1713,13 +1736,13 @@ function run() {
 		// 新版本真的起不来由升级程序体检发现、回滚，另有记录
 		const upgrading = exists(cfg.updDir + '/state.json') || holdRead()?.why == 'upgrade';
 		if (upgrading) log('升级程序正在装包：上一个管控进程是装包时结束的，不算崩溃');
-		else if (stall) errNote('stall', '管控程序卡住了 10 分钟以上，看门狗放开网络并重启了它', pre && length(pre) ? pre : null, true);
-		else errNote('crash', lastExit ? '上次管控程序异常退出（' + (lastExit.err ?? '?') + '），已重新启动' : '上次管控程序没有正常退出（崩溃或被杀），已重新启动', pre && length(pre) ? pre : null, true);
+		else if (stall) errNote('stall', '管控程序卡住了 10 分钟以上，看门狗放开网络并重启了它' + (was != '' ? '；卡在：' + (lastStep[0]) : ''), pre && length(pre) ? pre : null, true);
+		else errNote('crash', (lastExit ? '上次管控程序异常退出（' + (lastExit.err ?? '?') + '），已重新启动' : '上次管控程序没有正常退出（崩溃或被杀），已重新启动') + (was != '' ? '；崩溃前在做：' + (lastStep[0]) : ''), pre && length(pre) ? pre : null, true);
 	}
 	// 每一步出错都只记下、不让整个程序退出（原来出异常就整个退出，靠 procd 拉起，一小时内超过 5 次就不再拉）；
 	// 卡住了由升级程序的看门狗放开网络、重启
 	// DOTI_FAIL_STEP 是测试开关：让这一步故意出异常，验证别的步骤和管控照常
-	const guard = (name, fn) => { try { if (getenv('DOTI_FAIL_STEP') == name) die('DOTI_FAIL_STEP ' + name); return fn(); } catch (e) { errNote('loop', name + '：' + e, null, false, e); return null; } };
+	const guard = (name, fn) => { stepMark(name); try { if (getenv('DOTI_FAIL_STEP') == name) die('DOTI_FAIL_STEP ' + name); return fn(); } catch (e) { errNote('loop', name + '：' + e, null, false, e); return null; } };
 	while (!exists(tmp('off'))) {
 		const m = mono(), g = gen();
 		if (g != seen) {
@@ -1732,6 +1755,7 @@ function run() {
 		}
 		else if (m >= nextTick) { guard('tick', () => tick(id, c)); nextTick = m + TICK; }
 		// 云端这一步出任何错都不影响管控（同样的错 10 分钟只记一次日志），下一圈照常再试
+		stepMark('cloud');
 		try { cloudStep(id, c); }
 		catch (e) { const s = '' + e; if (s != cloudErr || m - cloudErrAt >= 600) { cloudErr = s; cloudErrAt = m; errNote('cloud', '云端这一步出错：' + s, null, false, e); } }
 		guard('base', () => baseApply(c));   // 不限速地址变了马上生效（规则没变时 baseApply 什么都不做）
@@ -1740,15 +1764,17 @@ function run() {
 		if (guard('remote', () => remoteStep(id, c))) { seen = -1; nextTick = 0; }
 		guard('report', () => reportStep(id, c));
 		guard('diag', () => diagStep(id));
-		if (m >= nextRrm || (rrmAt && m >= rrmAt)) { rrmAt = 0; nextRrm = m + (rrmSync() ? REAPPLY : 60); }
+		if (m >= nextRrm || (rrmAt && m >= rrmAt)) { stepMark('rrm'); rrmAt = 0; nextRrm = m + (rrmSync() ? REAPPLY : 60); }
 		if (getenv('DOTI_ONCE')) break;
 		if (vclock != null) { vclock++; if (--loops <= 0) break; continue; }
+		stepMark('idle');
 		sleep(1000);
 	}
 	saveBaseline();
 	usageSave();
 	writeJson(etc('state.json'), st);
 	fs.unlink(tmp('running'));
+	fs.unlink(tmp('step'));   // 正常退出不留「在做哪一步」，下次启动不会误当成崩溃现场
 	return 0;
 }
 

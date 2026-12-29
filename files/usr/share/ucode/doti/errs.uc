@@ -4,8 +4,9 @@
 
 export const TYPES = ['crash', 'stall', 'loop', 'nft', 'dns', 'cloud', 'store', 'bell', 'wifi', 'usage'];
 export const MAX_TYPES = 10, MSG_MAX = 120, CTX_LINES = 8, CTX_PER_DAY = 3, DEDUP = 60, SYS_LINES = 6;
-// 每个版本附几次现场：崩溃、卡住每次的原因可能不同，多留几次；其余第一次就够
-export const CTX_TIMES = { crash: 3, stall: 3 };
+// 崩溃、卡住每次的原因可能不同：每次都附现场，当天只留最近 CTX_ROLL 段（新的顶掉旧的，云端按时间累积）；
+// 其余类型在这个版本上第一次出现时附一次就够
+export const CTX_ROLL = 3, ROLL_TYPES = ['crash', 'stall'];
 
 // 按字节截断但不切坏 UTF-8（续字节 10xxxxxx 不能当开头）
 export function cut(s, n) {
@@ -28,12 +29,28 @@ export function scrub(s) {
 	return s;
 };
 
+// 一段现场：出错前最近 CTX_LINES 行日志（清理过），extra() 给的出错那一刻的状态和系统告警
+function mkCtx(typ, t, ver, lines, extra) {
+	const ls = [];
+	for (let i = length(lines) > CTX_LINES ? length(lines) - CTX_LINES : 0; i < length(lines); i++) push(ls, cut(scrub(lines[i]), 160));
+	const c = { type: typ, at: t, ver, lines: ls };
+	let x = null;
+	try { x = type(extra) == 'function' ? extra() : extra; } catch (e) { x = null; }
+	if (type(x?.sys) == 'string' && x.sys != '') c.sys = cut(x.sys, 160);
+	if (type(x?.klines) == 'array' && length(x.klines)) {
+		const kl = [], n = length(x.klines);
+		for (let i = n > SYS_LINES ? n - SYS_LINES : 0; i < n; i++) push(kl, cut(scrub(x.klines[i]), 160));
+		c.klines = kl;
+	}
+	return c;
+}
+
 function dayOf(t) { const lt = localtime(t); return sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday); }
 function clean(st) { return type(st) == 'object' ? st : { errs: {}, seen: {}, ctx: [] }; }
 
 // 记一次错误：st 是 errors.json 的内容（没有就 null），返回 [新的 st, 记了没有]。
 // 同一类型、同样的说明 60 秒内只算一次（持续的毛病不刷计数）；一天最多 10 种类型，多的归 other；
-// 这一类在这个版本上第一次出现、当天现场还没满 3 段时，附 lines（出错前最近几行日志）
+// 这一类在这个版本上第一次出现、当天现场还没满 3 段时，附 lines（出错前最近几行日志）；崩溃、卡住每次都附，当天只留最近 3 段
 // extra 是函数（只在真要附现场时才调，省得每次出错都去读系统状态），返回 { sys: 出错那一刻的状态一行, klines: 系统日志里内核、无线等告警几行 }
 export function note(st, typ, msg, t, ver, lines, extra) {
 	st = clean(st);
@@ -51,23 +68,19 @@ export function note(st, typ, msg, t, ver, lines, extra) {
 	const seen = type(st.seen) == 'object' ? st.seen : {};
 	const sv = type(seen[ver]) == 'array' ? seen[ver] : [];
 	let ctx = filter(type(st.ctx) == 'array' ? st.ctx : [], c => dayOf(c.at ?? 0) == day || dayOf(c.at ?? 0) == yday);
-	if (length(filter(sv, x => x == typ)) < (CTX_TIMES[typ] ?? 1)) {
+	const roll = index(ROLL_TYPES, typ) >= 0;
+	if (roll && type(lines) == 'array' && length(lines)) {
+		push(ctx, mkCtx(typ, t, ver, lines, extra));
+		// 当天同一类只留最近 CTX_ROLL 段：从最早的删起，别的类型、昨天的不动
+		let n = length(filter(ctx, c => c.type == typ && dayOf(c.at) == day));
+		ctx = filter(ctx, c => { if (n > CTX_ROLL && c.type == typ && dayOf(c.at) == day) { n--; return false; } return true; });
+	}
+	else if (!roll && length(filter(sv, x => x == typ)) < 1) {
 		// 当天现场满了就算见过（不再试）；还没有日志可附（刚启动）先不算，下次出现再附
-		const nToday = length(filter(ctx, c => dayOf(c.at) == day));
+		const nToday = length(filter(ctx, c => dayOf(c.at) == day && index(ROLL_TYPES, c.type) < 0));   // 崩溃、卡住的滚动现场不占这 3 段
 		if (nToday >= CTX_PER_DAY) push(sv, typ);
 		else if (type(lines) == 'array' && length(lines)) {
-			const ls = [];
-			for (let i = length(lines) > CTX_LINES ? length(lines) - CTX_LINES : 0; i < length(lines); i++) push(ls, cut(scrub(lines[i]), 160));
-			const c = { type: typ, at: t, ver, lines: ls };
-			let x = null;
-			try { x = type(extra) == 'function' ? extra() : extra; } catch (e) { x = null; }
-			if (type(x?.sys) == 'string' && x.sys != '') c.sys = cut(x.sys, 160);
-			if (type(x?.klines) == 'array' && length(x.klines)) {
-				const kl = [], n = length(x.klines);
-				for (let i = n > SYS_LINES ? n - SYS_LINES : 0; i < n; i++) push(kl, cut(scrub(x.klines[i]), 160));
-				c.klines = kl;
-			}
-			push(ctx, c);
+			push(ctx, mkCtx(typ, t, ver, lines, extra));
 			push(sv, typ);
 		}
 	}
@@ -77,11 +90,11 @@ export function note(st, typ, msg, t, ver, lines, extra) {
 };
 
 // 报到用的部分：今天、昨天的计数和现场（不带 seen）。按 t 的日期过滤：没有新错误写入时文件不会自己清，
-// 前天及更早的不再带上
+// 前天及更早的不再带上；崩溃、卡住的滚动现场只带今天的（昨天的白天已经随报到上去了，免得包太大把现场整个丢掉）
 export function forReport(st, t) {
 	st = clean(st);
 	const day = dayOf(t), yday = dayOf(t - 86400), errs = {};
 	for (let d in keys(type(st.errs) == 'object' ? st.errs : {})) if (d == day || d == yday) errs[d] = st.errs[d];
-	const ctx = filter(type(st.ctx) == 'array' ? st.ctx : [], c => dayOf(c?.at ?? 0) == day || dayOf(c?.at ?? 0) == yday);
+	const ctx = filter(type(st.ctx) == 'array' ? st.ctx : [], c => dayOf(c?.at ?? 0) == day || (dayOf(c?.at ?? 0) == yday && index(ROLL_TYPES, c?.type) < 0));
 	return { errs, ctx };
 };
